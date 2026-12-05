@@ -1,0 +1,10 @@
+data/
+work/
+runs/*/
+*.pt
+*.csv
+*.npz
+*.log
+metric.py
+__pycache__/
+.venv/
