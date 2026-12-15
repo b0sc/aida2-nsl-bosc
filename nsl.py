@@ -803,6 +803,77 @@ def cmd_cv(args):
     print(json.dumps(summary, indent=1))
 
 
+def shoulder_roll(xyz, m):
+    """Median roll (rad) of the shoulder line in a cached clip (joint 1 = left shoulder, 2 = right shoulder)."""
+    ok = m[:, 1] & m[:, 2]
+    if not ok.any():
+        return 0.0
+    v = xyz[ok, 1, :2].astype(np.float32) - xyz[ok, 2, :2].astype(np.float32)
+    return float(np.median(np.arctan2(v[:, 1], v[:, 0])))
+
+
+def test_canon(cache, t1, t2, test):
+    """Final round (Dec 15 analysis): the test camera is rolled 5-10 deg relative to training for the same signers.
+    Rotate each TEST clip so its shoulder roll equals its signer's median training roll. Uses test landmarks and
+    test.csv participant_id only (no labels). Training clips are untouched."""
+    tr = pd.concat([t1[["sequence_id", "participant_id"]], t2[["sequence_id", "participant_id"]]])
+    target = {p: float(np.median([shoulder_roll(*cache[int(s)]) for s in g.sequence_id])) for p, g in tr.groupby("participant_id")}
+    glob = float(np.median(list(target.values())))
+    out, rots = dict(cache), []
+    for sid, pid in zip(test.sequence_id, test.participant_id):
+        xyz, m = cache[int(sid)]
+        a = float(np.clip(target.get(pid, glob) - shoulder_roll(xyz, m), -math.radians(15), math.radians(15)))  # cap: bad shoulder fits
+        R = np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]], np.float32)
+        x = xyz.astype(np.float32).copy()
+        x[..., :2] = x[..., :2] @ R.T
+        x[~m] = 0
+        out[int(sid)] = (x.astype(np.float16), m)
+        rots.append(math.degrees(a))
+    print(f"test-canon: rotated {len(rots)} test clips, median {np.median(rots):+.1f} deg, |max| {np.abs(rots).max():.1f} deg", flush=True)
+    if CFG.get("test_align"):
+        out = test_align(out, t1, t2, test)
+    return out
+
+
+MOVING = [3, 4, 5, 6] + list(range(7, 49))  # elbows, wrists, both hands
+
+
+def _xy_stats(cache, sids):
+    pts = []
+    for s in sids:
+        x, m = cache[int(s)]
+        sel = m[:, MOVING]
+        pts.append(x[:, MOVING, :2].astype(np.float32)[sel])
+    p = np.concatenate(pts) if pts else np.zeros((0, 2), np.float32)
+    return p.mean(0), p.std(0) + 1e-3, len(p)
+
+
+def test_align(cache, t1, t2, test):
+    """Final round (Dec 15 analysis): for the same signers, test hands sit ~1 shoulder-width lower and further out.
+    Per signer and task, affinely map the test clips' arm/hand xy distribution (mean, std per axis) onto that signer's
+    training distribution. Label-free: test landmarks + participant_id only."""
+    out = dict(cache)
+    for (pid, task), g in test.groupby(["participant_id", "task_type"]):
+        tr = (t1 if task == "translation" else t2)
+        ref = tr[tr.participant_id == pid].sequence_id
+        if len(ref) < 10:  # too few same-task clips: use all of this signer's training clips
+            ref = pd.concat([t1, t2])[lambda d: d.participant_id == pid].sequence_id
+        if len(ref) < 10 or len(g) < 10:  # small groups give noisy statistics
+            continue
+        mu_tr, sd_tr, _ = _xy_stats(out, ref)
+        mu_te, sd_te, _ = _xy_stats(out, g.sequence_id)
+        k = np.clip(sd_tr / sd_te, 0.5, 2.0)
+        for sid in g.sequence_id:
+            x, m = out[int(sid)]
+            x = x.astype(np.float32).copy()
+            x[..., :2] = (x[..., :2] - mu_te) * k + mu_tr
+            x[~m] = 0
+            out[int(sid)] = (x.astype(np.float16), m)
+        print(f"test-align {task[:5]} signer {sorted(test.participant_id.unique()).index(pid)}: n {len(g)}, "
+              f"shift {np.round(mu_tr - mu_te, 2)}, scale {np.round(k, 2)}", flush=True)
+    return out
+
+
 def cmd_full(args):
     t1, t2, test, sign_list, sign_index, vocab_index, bank, cache = setup()
     cv = {} if args.tau and args.t2_mode else json.loads((WORK / f"cv_v2_e{args.epochs}.json").read_text())
@@ -815,14 +886,20 @@ def cmd_full(args):
     base_mode, assign = t2_mode.split("+")[0], t2_mode.endswith("+assign")
     S = np.zeros((len(te2), len(sign_list)))
     W = np.zeros((len(te1), len(vocab_index)))
+    qcache = test_canon(cache, t1, t2, test) if args.test_canon else cache  # Final: label-free test-time roll fix
     for s in range(args.seeds):
-        model = train_model(cache, t2_all, t1_all, len(sign_list), vocab_index, args.epochs, 1000 + s, log=f"seed {s}")
-        sl, _, em = predict(model, cache, [int(x) for x in te2.sequence_id], L_T2)
+        if args.load:  # Final: reuse the weights a previous `full` run saved in NSL_WORK
+            model = Net(len(sign_list), len(vocab_index)).to(DEV)
+            model.load_state_dict(torch.load(WORK / f"model_seed{s}.pt", map_location=DEV))
+            model.eval()
+        else:
+            model = train_model(cache, t2_all, t1_all, len(sign_list), vocab_index, args.epochs, 1000 + s, log=f"seed {s}")
+            torch.save(model.state_dict(), WORK / f"model_seed{s}.pt")
+        sl, _, em = predict(model, qcache, [int(x) for x in te2.sequence_id], L_T2)
         _, _, em_tr = predict(model, cache, [x for x, _, _ in t2_all], L_T2)
-        _, wl, _ = predict(model, cache, [int(x) for x in te1.sequence_id], L_T1)
+        _, wl, _ = predict(model, qcache, [int(x) for x in te1.sequence_id], L_T1)
         S += class_scores(sl, em, em_tr, tr_lab, len(sign_list))[base_mode] / args.seeds
         W += wl / args.seeds
-        torch.save(model.state_dict(), WORK / f"model_seed{s}.pt")
     t2_pred = [sign_list[i] for i in decide(S, assign)]
     B = bank_word_matrix(bank, vocab_index)
     B = B / np.maximum(B.sum(1, keepdims=True), 1) ** args.gamma  # D25 length normalisation
@@ -974,9 +1051,13 @@ if __name__ == "__main__":
     fl.add_argument("--tta", action="store_true", help="D22: average predictions over original + mirror")
     fl.add_argument("--prefetch", action="store_true", help="D39: build training batches on a background thread (same data stream)")
     fl.add_argument("--amp", action="store_true", help="D39: fp16 mixed precision (CUDA with GradScaler; MPS autocast)")
+    fl.add_argument("--load", action="store_true", help="Final: load model_seed*.pt from NSL_WORK instead of training")
+    fl.add_argument("--test-canon", action="store_true", help="Final: rotate test clips to their signer's training shoulder roll")
+    fl.add_argument("--test-align", action="store_true", help="Final: with --test-canon, align each test signer's arm/hand xy stats to their training stats")
     a = ap.parse_args()
     if a.cmd in ("cv", "full"):
         CFG["prefetch"], CFG["amp"], CFG["arch"] = a.prefetch, a.amp, a.arch
+        CFG["test_align"] = getattr(a, "test_align", False)
         CFG["init"], CFG["ls"], CFG["cos"], CFG["cos_m"], CFG["t1w"] = a.init, a.ls, a.cos, a.cos_m, a.t1w
     if a.cmd in ("cv", "full"):
         ABL["raw_velocity"], ABL["v1_resample"] = a.raw_velocity, a.v1_resample
