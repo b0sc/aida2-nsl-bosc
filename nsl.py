@@ -41,14 +41,14 @@ FACE = LIPS + [33, 133, 362, 263] + [70, 105, 300, 334]
 LH, RH = slice(7, 28), slice(28, 49)
 NJ = 7 + 21 + 21 + len(FACE)  # 77
 L_T2, L_T1 = 64, 160
-ABL = {"raw_velocity": False, "v1_resample": False, "mirror": False, "tta": False, "strong_aug": False, "t1_nocrop": False, "no_face": False, "aug2": False, "angles": False}  # single-factor ablations (D5, D7); D22 mirror/TTA
+ABL = {"raw_velocity": False, "v1_resample": False, "mirror": False, "tta": False, "strong_aug": False, "t1_nocrop": False, "no_face": False, "aug2": False, "angles": False, "shift_aug": False}  # single-factor ablations (D5, D7); D22 mirror/TTA
 # left-right mirror permutation of the 77 joints (MediaPipe symmetric pairs; hands swap blocks)
 _FACE_PAIRS = {61: 291, 185: 409, 40: 270, 39: 269, 37: 267, 0: 0, 375: 146, 321: 91, 405: 181, 314: 84, 17: 17,
                33: 263, 133: 362, 70: 300, 105: 334}
 _FACE_PAIRS |= {v: k for k, v in _FACE_PAIRS.items()}
 MIRROR = np.array([0, 2, 1, 4, 3, 6, 5] + list(range(28, 49)) + list(range(7, 28))
                   + [49 + FACE.index(_FACE_PAIRS[j]) for j in FACE])
-CFG = {"prefetch": False, "amp": False, "init": None, "ls": 0.1, "t1w": 3.0, "adv": 0.0, "n_pid": 0, "cos": False, "cos_s": 30.0, "cos_m": 0.2}  # cos: D24 CosFace sign head  # optional pretrained encoder (Option B, cmd_pretrain)
+CFG = {"prefetch": False, "amp": False, "init": None, "ls": 0.1, "t1w": 3.0, "adv": 0.0, "n_pid": 0, "cos": False, "cos_s": 30.0, "cos_m": 0.2, "arch": "convtf"}  # cos: D24 CosFace sign head  # optional pretrained encoder (Option B, cmd_pretrain)
 
 
 def load_tables():
@@ -114,6 +114,8 @@ def augment(xyz, m, rng, keep_all=False):
     m = m.copy()
     if ABL["mirror"] and rng.random() < 0.5:
         xyz, m = mirror(xyz, m)
+    if ABL["shift_aug"] and rng.random() < 0.5:  # Final: test-condition augmentation
+        xyz, m = test_shift(xyz, m, rng, rng.uniform(0.5, 1.5))
     if ABL["strong_aug"] and len(xyz) > 4:  # D26 (ISLR-2023 style): random speed 0.7-1.3x
         T0 = len(xyz)
         lo, hi = (0.5, 1.5) if ABL["aug2"] else (0.7, 1.3)  # D33: wider speed range
@@ -156,6 +158,23 @@ def augment(xyz, m, rng, keep_all=False):
             L = max(1, int(len(m) * rng.uniform(0.2, 0.6)))
             s0 = int(rng.integers(0, len(m) - L + 1))
             m[s0:s0 + L, cols] = False
+    xyz[~m] = 0
+    return xyz, m
+
+
+def test_shift(xyz, m, rng, strength=1.0):
+    """Final round: imitate the measured test conditions (aggregate stats, Dec 12): left-hand detection ~45% of
+    training's, camera tilted ~4.5 deg, signing ~1.2x slower. strength scales all three."""
+    xyz = xyz.astype(np.float32).copy()
+    m = m.copy()
+    T0 = len(xyz)
+    idx = np.rint(np.linspace(0, T0 - 1, max(4, int(T0 * (1 + 0.2 * strength))))).astype(int)
+    xyz, m = xyz[idx], m[idx]
+    a = math.radians(4.5 * strength) * (1 if rng.random() < 0.5 else -1)
+    R = np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]], np.float32)
+    xyz[..., :2] = xyz[..., :2] @ R.T
+    drop = rng.random(len(m)) < 0.55 * strength
+    m[drop, LH] = False
     xyz[~m] = 0
     return xyz, m
 
@@ -269,14 +288,139 @@ class _GradRev(torch.autograd.Function):
         return -g
 
 
+
+# ── Final round: alternative backbones (one per submitted architecture) ──────
+def _skeleton_adjacency():
+    """77-node graph: 7 pose, 21+21 hands, 28 face; self loops; symmetric-normalised."""
+    E = [(0, 1), (0, 2), (1, 2), (1, 3), (3, 5), (2, 4), (4, 6), (5, 7), (6, 28)]
+    H = [(0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7), (7, 8), (5, 9), (9, 10), (10, 11), (11, 12),
+         (9, 13), (13, 14), (14, 15), (15, 16), (13, 17), (17, 18), (18, 19), (19, 20), (0, 17)]
+    for off in (7, 28):
+        E += [(off + a, off + b) for a, b in H]
+    E += [(49 + i, 49 + (i + 1) % 20) for i in range(20)] + [(0, 49 + i) for i in range(20, 28)] + [(0, 49), (0, 59)]
+    A = np.eye(NJ, dtype=np.float32)
+    for a, b in E:
+        A[a, b] = A[b, a] = 1
+    d = A.sum(1) ** -0.5
+    return torch.from_numpy(d[:, None] * A * d[None, :])
+
+
+class GCNBlock(nn.Module):
+    def __init__(self, cin, cout, A, k=9, p=0.2):
+        super().__init__()
+        self.register_buffer("A", A)
+        self.B = nn.Parameter(torch.zeros_like(A))  # learned residual adjacency
+        self.spatial = nn.Conv2d(cin, cout, 1)
+        self.temporal = nn.Sequential(nn.BatchNorm2d(cout), nn.GELU(), nn.Conv2d(cout, cout, (k, 1), padding=(k // 2, 0), groups=cout),
+                                      nn.Conv2d(cout, cout, 1), nn.BatchNorm2d(cout), nn.Dropout(p))
+        self.res = nn.Identity() if cin == cout else nn.Conv2d(cin, cout, 1)
+
+    def forward(self, x):  # x (B, C, L, V)
+        y = self.spatial(torch.einsum("bclv,vw->bclw", x, self.A + self.B))
+        return F.gelu(self.temporal(y) + self.res(x))
+
+
+class STGCN(nn.Module):
+    """Spatial-temporal graph conv over the 77 joints (position, velocity, hand-relative shape per joint)."""
+    def __init__(self, d):
+        super().__init__()
+        A = _skeleton_adjacency()
+        ch = [9, 64, 96, 128, 128]
+        self.bn = nn.BatchNorm1d(9 * NJ)
+        self.blocks = nn.ModuleList([GCNBlock(ch[i], ch[i + 1], A) for i in range(4)])
+        self.out = nn.Sequential(nn.Linear(128, d), nn.LayerNorm(d))
+
+    def forward(self, x):  # x (B, L, DIN)
+        B, L, _ = x.shape
+        pos = x[..., :NJ * 3].reshape(B, L, NJ, 3)
+        vel = x[..., NJ * 3:NJ * 6].reshape(B, L, NJ, 3)
+        rel = torch.zeros_like(pos)
+        rel[:, :, 7:49] = x[..., NJ * 6:NJ * 6 + 126].reshape(B, L, 42, 3)
+        j = torch.cat([pos, vel, rel], -1)  # (B, L, V, 9)
+        j = self.bn(j.reshape(B, L, -1).transpose(1, 2)).transpose(1, 2).reshape(B, L, NJ, 9)
+        h = j.permute(0, 3, 1, 2)  # (B, 9, L, V)
+        for blk in self.blocks:
+            h = blk(h)
+        return self.out(h.mean(-1).transpose(1, 2))  # (B, L, d)
+
+
+class BiGRU(nn.Module):
+    def __init__(self, d):
+        super().__init__()
+        self.inp = nn.Sequential(nn.Linear(DIN, d), nn.LayerNorm(d), nn.GELU(), nn.Dropout(0.1))
+        self.rnn = nn.GRU(d, d // 2, num_layers=2, batch_first=True, bidirectional=True, dropout=0.2)
+        self.ln = nn.LayerNorm(d)
+
+    def forward(self, x):
+        return self.ln(self.rnn(self.inp(x))[0])
+
+
+class TCN(nn.Module):
+    """Pure temporal CNN: residual dilated convolutions, no attention or recurrence."""
+    def __init__(self, d, dil=(1, 2, 4, 8, 1, 2, 4, 8), k=5):
+        super().__init__()
+        self.inp = nn.Sequential(nn.Linear(DIN, d), nn.LayerNorm(d), nn.GELU(), nn.Dropout(0.1))
+        self.blocks = nn.ModuleList([nn.Conv1d(d, d, k, padding=k // 2 * r, dilation=r) for r in dil])
+        self.lns = nn.ModuleList([nn.LayerNorm(d) for _ in dil])
+        self.drop = nn.Dropout(0.2)
+
+    def forward(self, x):
+        h = self.inp(x)
+        for conv, ln in zip(self.blocks, self.lns):
+            h = h + self.drop(F.gelu(conv(ln(h).transpose(1, 2)).transpose(1, 2)))
+        return h
+
+
+class ConformerBlock(nn.Module):
+    def __init__(self, d, heads=4, k=15, p=0.2):
+        super().__init__()
+        ff = lambda: nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 2 * d), nn.SiLU(), nn.Dropout(p), nn.Linear(2 * d, d), nn.Dropout(p))
+        self.ff1, self.ff2 = ff(), ff()
+        self.ln_att = nn.LayerNorm(d)
+        self.att = nn.MultiheadAttention(d, heads, dropout=p, batch_first=True)
+        self.ln_conv = nn.LayerNorm(d)
+        self.pw1 = nn.Linear(d, 2 * d)
+        self.dw = nn.Conv1d(d, d, k, padding=k // 2, groups=d)
+        self.ln_dw = nn.LayerNorm(d)
+        self.pw2 = nn.Linear(d, d)
+        self.drop = nn.Dropout(p)
+        self.ln_out = nn.LayerNorm(d)
+
+    def forward(self, h):
+        h = h + 0.5 * self.ff1(h)
+        a = self.ln_att(h)
+        h = h + self.drop(self.att(a, a, a, need_weights=False)[0])
+        c = F.glu(self.pw1(self.ln_conv(h)), -1)
+        c = F.silu(self.ln_dw(self.dw(c.transpose(1, 2)).transpose(1, 2)))
+        h = h + self.drop(self.pw2(c))
+        return self.ln_out(h + 0.5 * self.ff2(h))
+
+
+class Conformer(nn.Module):
+    def __init__(self, d, n=3):
+        super().__init__()
+        self.inp = nn.Sequential(nn.Linear(DIN, d), nn.LayerNorm(d), nn.GELU(), nn.Dropout(0.1))
+        self.pos = nn.Parameter(torch.zeros(1, 256, d))
+        self.blocks = nn.Sequential(*[ConformerBlock(d) for _ in range(n)])
+
+    def forward(self, x):
+        h = self.inp(x)
+        return self.blocks(h + self.pos[:, :h.shape[1]])
+
+
+BACKBONES = {"stgcn": STGCN, "gru": BiGRU, "tcn": TCN, "conformer": Conformer}
+
 class Net(nn.Module):
     def __init__(self, n_sign, n_word, d=256):
         super().__init__()
+        self.backbone = BACKBONES[CFG["arch"]](d) if CFG["arch"] != "convtf" else None
         self.inp = nn.Sequential(nn.Linear(DIN, d), nn.LayerNorm(d), nn.GELU(), nn.Dropout(0.1))
         self.convs = nn.Sequential(*[ConvBlock(d) for _ in range(3)])
         self.pos = nn.Parameter(torch.zeros(1, 256, d))
         layer = nn.TransformerEncoderLayer(d, 4, d * 2, 0.2, batch_first=True, norm_first=True)
         self.tf = nn.TransformerEncoder(layer, 2, enable_nested_tensor=False)
+        if self.backbone is not None:  # Final: the other backbones do not use the conv+transformer layers
+            del self.inp, self.convs, self.pos, self.tf
         self.att = nn.Linear(d, 1)
         self.norm = nn.LayerNorm(d)
         self.sign = CosHead(d, n_sign) if CFG["cos"] else nn.Linear(d, n_sign)
@@ -286,8 +430,11 @@ class Net(nn.Module):
             self.spk = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, CFG["n_pid"]))
 
     def embed(self, x):
-        h = self.convs(self.inp(x))
-        h = self.tf(h + self.pos[:, :h.shape[1]])
+        if self.backbone is not None:
+            h = self.backbone(x)
+        else:
+            h = self.convs(self.inp(x))
+            h = self.tf(h + self.pos[:, :h.shape[1]])
         w = torch.softmax(self.att(h), 1)
         return self.norm((w * h).sum(1))
 
@@ -568,7 +715,13 @@ def cmd_cv(args):
         model = train_model(cache, t2_tr, list(zip(tr.sequence_id.astype(int), tr.phrase)), len(sign_list),
                             vocab_index, args.epochs, args.seed + f, log=f"fold {f}")
         # T2
-        sl, _, em_va = predict(model, cache, [int(s) for s in t2_va.sequence_id], L_T2)
+        qcache = cache
+        if getattr(args, "shift_eval", False):  # Final: score hold-outs under simulated test conditions
+            qcache = dict(cache)
+            srng = np.random.default_rng(12345)
+            for sid in t2_va.sequence_id:
+                qcache[int(sid)] = test_shift(*cache[int(sid)], srng)
+        sl, _, em_va = predict(model, qcache, [int(s) for s in t2_va.sequence_id], L_T2)
         _, _, em_tr = predict(model, cache, [s for s, _, _ in t2_tr], L_T2)
         tr_lab = np.array([i for _, i, _ in t2_tr])
         sc = class_scores(sl, em_va, em_tr, tr_lab, len(sign_list))
@@ -626,7 +779,8 @@ def cmd_cv(args):
             ref = t1.phrase.iloc[r]
             in_bank += ref in set(tr_bank)
             oracle[r] = max(tr_bank, key=lambda c: utility(c, ref))
-    oracle_score = score_t1(oracle, list(t1.phrase))
+    om = [o is not None for o in oracle]  # Final: score only completed folds (fixes --folds < 5)
+    oracle_score = score_t1([o for o in oracle if o is not None], list(t1.phrase[om]))
     print(f"  T1 val phrases found exactly in the fold bank: {in_bank}/{len(t1)}; oracle ceiling {oracle_score}", flush=True)
     best_tau = max(TAUS, key=lambda t: results[str(t)]["t1"])
     n_cross = [s.pop("n_cross")["t2"] for s in t2_scores]
@@ -791,6 +945,9 @@ if __name__ == "__main__":
     c.add_argument("--amp", action="store_true", help="D39: fp16 mixed precision (CUDA with GradScaler; MPS autocast)")
     c.add_argument("--init", default=None)
     c.add_argument("--ls", type=float, default=0.1, help="T2 label smoothing (D16)")
+    c.add_argument("--shift-aug", action="store_true", help="Final: test-condition augmentation")
+    c.add_argument("--shift-eval", action="store_true", help="Final: score T2 hold-outs under simulated test conditions")
+    c.add_argument("--arch", choices=["convtf", *BACKBONES], default="convtf", help="Final: encoder backbone")
     fl = sp.add_parser("full")
     fl.add_argument("--epochs", type=int, default=80)
     fl.add_argument("--seeds", type=int, default=3)
@@ -800,6 +957,8 @@ if __name__ == "__main__":
     fl.add_argument("--gamma", type=float, default=1.0, help="D25: T1 length normalisation (0 = pre-D25 behaviour)")
     fl.add_argument("--init", default=None)
     fl.add_argument("--ls", type=float, default=0.1)
+    fl.add_argument("--shift-aug", action="store_true", help="Final: test-condition augmentation")
+    fl.add_argument("--arch", choices=["convtf", *BACKBONES], default="convtf", help="Final: encoder backbone")
     fl.add_argument("--raw-velocity", action="store_true")
     fl.add_argument("--v1-resample", action="store_true")
     fl.add_argument("--mirror", action="store_true", help="D22: random left-right mirror augmentation")
@@ -817,14 +976,14 @@ if __name__ == "__main__":
     fl.add_argument("--amp", action="store_true", help="D39: fp16 mixed precision (CUDA with GradScaler; MPS autocast)")
     a = ap.parse_args()
     if a.cmd in ("cv", "full"):
-        CFG["prefetch"], CFG["amp"] = a.prefetch, a.amp
+        CFG["prefetch"], CFG["amp"], CFG["arch"] = a.prefetch, a.amp, a.arch
         CFG["init"], CFG["ls"], CFG["cos"], CFG["cos_m"], CFG["t1w"] = a.init, a.ls, a.cos, a.cos_m, a.t1w
     if a.cmd in ("cv", "full"):
         ABL["raw_velocity"], ABL["v1_resample"] = a.raw_velocity, a.v1_resample
         ABL["mirror"], ABL["tta"], ABL["strong_aug"], ABL["t1_nocrop"] = a.mirror, a.tta, a.strong_aug, a.t1_nocrop
         CFG["adv"] = a.adv
-        ABL["no_face"], ABL["aug2"], ABL["angles"] = a.no_face, a.aug2, a.angles
+        ABL["no_face"], ABL["aug2"], ABL["angles"], ABL["shift_aug"] = a.no_face, a.aug2, a.angles, a.shift_aug
         DIN = NJ * 3 * 2 + 42 * 3 + 4 + (30 if a.angles else 0)
     if a.cmd == "cv":
-        a.tag = "".join("_" + k for k, v in ABL.items() if v) + ("_pretrained" if a.init else "") + (f"_ls{a.ls:g}" if a.ls != 0.1 else "") + (f"_cos{a.cos_m:g}" if a.cos else "") + (f"_t1w{a.t1w:g}" if a.t1w != 3.0 else "") + (f"_adv{a.adv:g}" if a.adv else "") + (f"_s{a.seed}" if a.seed else "")
+        a.tag = "".join("_" + k for k, v in ABL.items() if v) + ("_pretrained" if a.init else "") + (f"_ls{a.ls:g}" if a.ls != 0.1 else "") + (f"_cos{a.cos_m:g}" if a.cos else "") + (f"_t1w{a.t1w:g}" if a.t1w != 3.0 else "") + (f"_adv{a.adv:g}" if a.adv else "") + (f"_{a.arch}" if a.arch != "convtf" else "") + ("_shifteval" if a.shift_eval else "") + (f"_s{a.seed}" if a.seed else "")
     {"prep": cmd_prep, "pretrain": cmd_pretrain, "cv": cmd_cv, "full": cmd_full}[a.cmd](a)
