@@ -1,0 +1,107 @@
+"""Ensemble saved full models (any epochs/seeds) into one submission; no retraining.
+
+Usage: python ens.py --models a.pt b.pt ... --t2-mode knn+assign --tau 1 --out work/x.csv [--tta]
+T2: per-model class scores (each kNN in its own embedding space) are averaged; T1: word logits averaged, then MBR.
+Prints aggregates only (NDA).
+"""
+import argparse
+
+import numpy as np
+import pandas as pd
+import torch
+
+import nsl
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--models", nargs="*", default=[], help="models used for both tasks")
+ap.add_argument("--t2-mode", default="knn+assign")
+ap.add_argument("--tau", type=float, default=1.0)
+ap.add_argument("--gamma", type=float, default=1.0, help="D25 T1 (default 1 = adopted rule; 0 = old): divide each candidate's summed word logits by its word count**gamma")
+ap.add_argument("--tta", action="store_true")
+ap.add_argument("--cos", action="store_true", help="models were trained with the D24 cosine head")
+ap.add_argument("--dtw", type=float, default=0.0, help="D36: weight of angle-feature DTW re-ranking for T2 (2 = OOF best; 0 = off)")
+ap.add_argument("--t1-dtw", type=float, default=0.0, help="D37: weight of angle-DTW to training phrase clips in T1 retrieval (0.25 = OOF best, L=64; 0 = off)")
+ap.add_argument("--dtw-palm", type=float, default=0.0, help="D36b: append palm normals to the T2 DTW features with this weight (2 = OOF best with --dtw 4; 0 = off)")
+ap.add_argument("--dtw-noelbow", action="store_true", help="D36b: drop the elbow angles from the T2 DTW features (OOF best with --dtw-palm 2 --dtw 4)")
+ap.add_argument("--dtw-spread", action="store_true", help="D36b: add finger-spread angles to the palm DTW features (needs --dtw-palm)")
+ap.add_argument("--same-pen", type=float, default=0.0, help="D38: penalty on gallery clips by the query's own signer (participant_id; OOF best 1.0 with palm DTW; 0 = off)")
+ap.add_argument("--t2-only-models", nargs="*", default=[], help="D32: models used for T2 only (e.g. ASL-pretrained; user rule: ASL weights for recognition only); never enter T1")
+ap.add_argument("--t1-only-models", nargs="*", default=[], help="models used for T1 only (never T2), e.g. to keep T1 = A+B+D while T2 = D+C")
+ap.add_argument("--dtw-trim", action="store_true", help="Final: cut idle frames before T2 DTW matching")
+ap.add_argument("--out", required=True)
+a = ap.parse_args()
+nsl.ABL["tta"] = a.tta
+nsl.CFG["cos"] = a.cos
+base, assign = a.t2_mode.split("+")[0], a.t2_mode.endswith("+assign")
+nsl.ABL["trim"] = False  # trimming is per model here ("@trim") and --dtw-trim, not NSL_TRIM
+t1, t2, test, sign_list, sign_index, vocab_index, bank, cache = nsl.setup()
+trimmed = dict(cache)
+for x in [*t2.sequence_id, *test.sequence_id[test.task_type == "recognition"]]:
+    trimmed[int(x)] = nsl.trim_idle(*cache[int(x)])
+t2_all = [(int(r.sequence_id), sign_index[r.sign]) for r in t2.itertuples()]
+tr_lab = np.array([i for _, i in t2_all])
+te2, te1 = test[test.task_type == "recognition"], test[test.task_type == "translation"]
+S = np.zeros((len(te2), len(sign_list)))
+if a.dtw:
+    import dtw_t2
+    dist = dtw_t2.dtw_distances(trimmed if a.dtw_trim else cache, list(te2.sequence_id), [x for x, _ in t2_all], palm=a.dtw_palm, elbow=not a.dtw_noelbow, spread=a.dtw_spread)
+W = np.zeros((len(te1), len(vocab_index)))
+n_t2 = len(a.models) + len(a.t2_only_models)
+n_t1 = len(a.models) + len(a.t1_only_models)
+for spec in a.models + a.t2_only_models + a.t1_only_models:  # D40: "model.pt@angles,noface,gru" = model trained with those feature flags and that --arch (default convtf)
+    t1_ok = spec in a.models or spec in a.t1_only_models
+    t2_ok = spec not in a.t1_only_models
+    f, _, opts = spec.partition("@")
+    opts = set(opts.split(",")) - {""}
+    assert opts <= {"angles", "noface", "trim", "d384", *nsl.BACKBONES}, f"unknown model option {opts}"
+    nsl.CFG["arch"] = next(iter(opts & set(nsl.BACKBONES)), "convtf")
+    nsl.ABL["angles"], nsl.ABL["no_face"] = "angles" in opts, "noface" in opts
+    nsl.DIN = nsl.NJ * 3 * 2 + 42 * 3 + 4 + (30 if "angles" in opts else 0)
+    model = nsl.Net(len(sign_list), len(vocab_index), **({"d": 384} if "d384" in opts else {})).to(nsl.DEV)
+    t2c = trimmed if "trim" in opts else cache
+    model.load_state_dict(torch.load(f, map_location="cpu"))
+    model.eval()
+    if t2_ok:
+        sl, _, em = nsl.predict(model, t2c, [int(x) for x in te2.sequence_id], nsl.L_T2)
+        _, _, em_tr = nsl.predict(model, t2c, [x for x, _ in t2_all], nsl.L_T2)
+    if t1_ok:
+        _, wl, _ = nsl.predict(model, cache, [int(x) for x in te1.sequence_id], nsl.L_T1)
+    if t2_ok and a.dtw:
+        same = (np.asarray(te2.participant_id.values, dtype=object)[:, None]
+                == np.asarray(t2.participant_id.values, dtype=object)[None, :]).astype(np.float32)
+        S += dtw_t2.fused_class_scores(em, em_tr, tr_lab, len(sign_list), dist, a.dtw, same, a.same_pen) / n_t2
+    elif t2_ok:
+        S += nsl.class_scores(sl, em, em_tr, tr_lab, len(sign_list))[base] / n_t2
+    if t1_ok:
+        W += wl / n_t1
+nsl.ABL["angles"], nsl.ABL["no_face"] = False, False  # D40: restore defaults after per-model feature options
+nsl.DIN = nsl.NJ * 3 * 2 + 42 * 3 + 4
+t2_pred = [sign_list[i] for i in nsl.decide(S, assign)]
+B = nsl.bank_word_matrix(bank, vocab_index)
+B = B / np.maximum(B.sum(1, keepdims=True), 1) ** a.gamma
+if a.t1_dtw:  # D37: s_c + lam * std_row(s) * zrow(-min DTW to the training clips of phrase c)
+    import dtw_t2
+    tr1 = [(int(r.sequence_id), r.phrase) for r in t1.itertuples()]
+    G = np.stack([dtw_t2.angle_feats(*cache[x], L=64) for x, _ in tr1])
+    Q = np.stack([dtw_t2.angle_feats(*cache[int(x)], L=64) for x in te1.sequence_id])
+    sd = G.std((0, 1), keepdims=True) + 1e-6
+    Dq = np.stack([dtw_t2.dtw_many(q, G / sd) for q in Q / sd])
+    col = {p: k for k, p in enumerate(bank)}
+    dc = np.full((len(te1), len(bank)), np.inf, np.float32)
+    for j, (_, ph) in enumerate(tr1):
+        np.minimum(dc[:, col[ph]], Dq[:, j], out=dc[:, col[ph]])
+    s = (W @ B.T) / max(a.tau, 1e-6)
+    s = s + a.t1_dtw * s.std(1, keepdims=True) * dtw_t2.zrow(-dc)
+    s = s - s.max(1, keepdims=True)
+    P = np.exp(s)
+    P /= P.sum(1, keepdims=True)
+    t1_pred = [bank[c] for c in (P @ nsl.utility_matrix(bank).T).argmax(1)]
+else:
+    t1_pred = [bank[c] for c in nsl.mbr_decode(W, B, nsl.utility_matrix(bank), a.tau)]
+pred = dict(zip(te2.sequence_id, t2_pred)) | dict(zip(te1.sequence_id, t1_pred))
+sub = pd.DataFrame({"sequence_id": test.sequence_id, "task_type": test.task_type, "prediction": test.sequence_id.map(pred)})
+assert len(sub) == len(test) and sub.prediction.notna().all() and (sub.prediction.str.len() > 0).all()
+assert sub[sub.task_type == "recognition"].prediction.isin(sign_index).all()
+sub.to_csv(a.out, index=False, encoding="utf-8")
+print(f"wrote {a.out}: {len(sub)} rows from {len(a.models)} models (+{len(a.t2_only_models)} T2-only, +{len(a.t1_only_models)} T1-only); T2 {a.t2_mode}, tau {a.tau}, gamma {a.gamma}, tta {a.tta}, dtw {a.dtw} (palm {a.dtw_palm}, noelbow {a.dtw_noelbow}, spread {a.dtw_spread}, same-pen {a.same_pen}), t1-dtw {a.t1_dtw}; "
+      f"distinct T2 {sub[sub.task_type == 'recognition'].prediction.nunique()}, distinct T1 {sub[sub.task_type == 'translation'].prediction.nunique()}")
