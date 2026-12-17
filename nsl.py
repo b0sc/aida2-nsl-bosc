@@ -41,7 +41,7 @@ FACE = LIPS + [33, 133, 362, 263] + [70, 105, 300, 334]
 LH, RH = slice(7, 28), slice(28, 49)
 NJ = 7 + 21 + 21 + len(FACE)  # 77
 L_T2, L_T1 = 64, 160
-ABL = {"raw_velocity": False, "v1_resample": False, "mirror": False, "tta": False, "strong_aug": False, "t1_nocrop": False, "no_face": False, "aug2": False, "angles": False, "shift_aug": False}  # single-factor ablations (D5, D7); D22 mirror/TTA
+ABL = {"raw_velocity": False, "v1_resample": False, "mirror": False, "tta": False, "strong_aug": False, "t1_nocrop": False, "no_face": False, "aug2": False, "angles": False, "shift_aug": False, "trim": os.environ.get("NSL_TRIM") == "1"}  # single-factor ablations (D5, D7); D22 mirror/TTA
 # left-right mirror permutation of the 77 joints (MediaPipe symmetric pairs; hands swap blocks)
 _FACE_PAIRS = {61: 291, 185: 409, 40: 270, 39: 269, 37: 267, 0: 0, 375: 146, 321: 91, 405: 181, 314: 84, 17: 17,
                33: 263, 133: 362, 70: 300, 105: 334}
@@ -115,7 +115,7 @@ def augment(xyz, m, rng, keep_all=False):
     if ABL["mirror"] and rng.random() < 0.5:
         xyz, m = mirror(xyz, m)
     if ABL["shift_aug"] and rng.random() < 0.5:  # Final: test-condition augmentation
-        xyz, m = test_shift(xyz, m, rng, rng.uniform(0.5, 1.5))
+        xyz, m = (cam_shift if CAMAUG else test_shift)(xyz, m, rng, rng.uniform(0.5, 1.5))
     if ABL["strong_aug"] and len(xyz) > 4:  # D26 (ISLR-2023 style): random speed 0.7-1.3x
         T0 = len(xyz)
         lo, hi = (0.5, 1.5) if ABL["aug2"] else (0.7, 1.3)  # D33: wider speed range
@@ -177,6 +177,44 @@ def test_shift(xyz, m, rng, strength=1.0):
     m[drop, LH] = False
     xyz[~m] = 0
     return xyz, m
+
+
+def cam_shift(xyz, m, rng, strength=1.0):
+    """Final v2 (17 Dec): imitate the MEASURED camera change for the same signers (aggregate, label-free stats):
+    consistent shoulder-line roll -5..-10 deg (train ~+1), smaller apparent body, hands lower / further out (up to
+    ~1 shoulder width), left hand detected ~45% as often, signing ~1.2x slower. Re-normalised on the shoulders after."""
+    xyz = xyz.astype(np.float32).copy()
+    m = m.copy()
+    T0 = len(xyz)
+    idx = np.rint(np.linspace(0, T0 - 1, max(4, int(T0 * (1 + 0.2 * strength))))).astype(int)
+    xyz, m = xyz[idx], m[idx]
+    a = math.radians(rng.uniform(-12, 2) * strength)
+    R = np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]], np.float32)
+    xyz[..., :2] = xyz[..., :2] @ R.T
+    dy, dx = rng.uniform(0.4, 1.3) * strength, rng.uniform(0.0, 0.7) * strength  # hands lower, further out
+    for sl, sx in ((list(range(7, 28)) + [5], 1.0), (list(range(28, 49)) + [6], -1.0)):  # left hand+wrist: +x side in shoulder frame? use joint sign
+        side = np.sign(np.median(xyz[:, sl[-1], 0][m[:, sl[-1]]])) if m[:, sl[-1]].any() else sx
+        xyz[:, sl, 1] += dy
+        xyz[:, sl, 0] += side * dx
+    xyz[:, [3, 4], 1] += dy / 2  # elbows half way
+    ok = m[:, 1] & m[:, 2]
+    if ok.any():  # re-normalise on the rolled shoulders (centre and width), as load_seq does
+        sh = xyz[ok][:, [1, 2]]
+        c = np.median((sh[:, 0] + sh[:, 1]) / 2, 0)
+        w = float(np.median(np.linalg.norm(sh[:, 0, :2] - sh[:, 1, :2], axis=-1)))
+        xyz = (xyz - c) / max(w, 1e-3)
+    drop = rng.random(len(m)) < 0.55 * strength
+    m[drop, LH] = False
+    xyz[~m] = 0
+    return np.clip(xyz, -10, 10), m
+
+
+SHIFT2 = os.environ.get("NSL_SHIFT2") == "1"  # shift-eval v2 = cam_shift instead of test_shift
+CAMAUG = os.environ.get("NSL_CAMAUG") == "1"  # training aug v3 = cam_shift
+
+
+def eval_shift(xyz, m, rng):
+    return cam_shift(xyz, m, rng) if SHIFT2 else test_shift(xyz, m, rng)
 
 
 def resample(xyz, m, L):
@@ -411,7 +449,7 @@ class Conformer(nn.Module):
 BACKBONES = {"stgcn": STGCN, "gru": BiGRU, "tcn": TCN, "conformer": Conformer}
 
 class Net(nn.Module):
-    def __init__(self, n_sign, n_word, d=256):
+    def __init__(self, n_sign, n_word, d=int(os.environ.get("NSL_D", 256))):
         super().__init__()
         self.backbone = BACKBONES[CFG["arch"]](d) if CFG["arch"] != "convtf" else None
         self.inp = nn.Sequential(nn.Linear(DIN, d), nn.LayerNorm(d), nn.GELU(), nn.Dropout(0.1))
@@ -672,9 +710,26 @@ def score_t1(pred, true):
     return {k: round(c[k], 4) for k in ("t1_bleu4", "t1_rouge_l", "t1_chrf++", "t1")}
 
 
+def trim_idle(xyz, m, pad=2):
+    """Final: cut the idle start and end of a sign clip (no detected hand raised above the resting elbow line).
+    Test clips idle longer than training clips (active share 0.68 vs 0.76), which distorts fixed-length resampling."""
+    hand = m[:, LH].any(1) | m[:, RH].any(1)
+    wrist = np.minimum(np.where(m[:, 5], xyz[:, 5, 1], 9), np.where(m[:, 6], xyz[:, 6, 1], 9))
+    on = np.where(hand & (wrist < np.median(np.maximum(xyz[:, 3, 1], xyz[:, 4, 1])) + 0.05))[0]
+    if len(on) < 6:
+        on = np.where(hand)[0]
+    if len(on) < 6:
+        return xyz, m
+    a, b = max(0, on[0] - pad), on[-1] + pad + 1
+    return xyz[a:b], m[a:b]
+
+
 def setup():
     t1, t2, test, labels = load_tables()
     cache = torch.load(WORK / "cache.pt", weights_only=False)
+    if ABL["trim"]:  # recognition clips only
+        for s in [*t2.sequence_id, *test.sequence_id[test.task_type == "recognition"]]:
+            cache[int(s)] = trim_idle(*cache[int(s)])
     sign_list = sorted(labels, key=labels.get)
     sign_index = {s: i for i, s in enumerate(sign_list)}
     vocab = sorted({w for ph in t1.phrase for w in metric._words(ph)})
@@ -700,7 +755,7 @@ def cmd_cv(args):
     repeated = [g.index.values for _, g in t2.groupby("sign") if len(g) >= 2]
     folds = rng.permutation(len(t1)) % 5
     oof_logits = np.zeros((len(t1), len(vocab_index)), np.float32)
-    t2_scores = []
+    t2_scores, dump = [], {"folds": folds}
     for f in range(args.folds):
         # T2 hold-out, redrawn per fold (D18): one sample from every sign with 2+ examples
         frng = np.random.default_rng(args.seed * 100 + f)
@@ -720,10 +775,11 @@ def cmd_cv(args):
             qcache = dict(cache)
             srng = np.random.default_rng(12345)
             for sid in t2_va.sequence_id:
-                qcache[int(sid)] = test_shift(*cache[int(sid)], srng)
+                qcache[int(sid)] = eval_shift(*cache[int(sid)], srng)
         sl, _, em_va = predict(model, qcache, [int(s) for s in t2_va.sequence_id], L_T2)
         _, _, em_tr = predict(model, cache, [s for s, _, _ in t2_tr], L_T2)
         tr_lab = np.array([i for _, i, _ in t2_tr])
+        dump |= {f"va_em{f}": em_va, f"tr_em{f}": em_tr}
         sc = class_scores(sl, em_va, em_tr, tr_lab, len(sign_list))
         t2_scores.append({mode_name(m, a): score_t2([sign_list[i] for i in decide(sc[m], a)], list(t2_va.sign))
                           for m, a in T2_MODES})
@@ -742,6 +798,8 @@ def cmd_cv(args):
         # T1
         _, wl, _ = predict(model, cache, [int(s) for s in va.sequence_id], L_T1)
         oof_logits[folds == f] = wl
+    if args.dump:  # model outputs for post-hoc checks (dtw_cv.py)
+        np.savez_compressed(WORK / f"oof{args.tag}.npz", t1_wl=oof_logits, **dump)
     # T1: tune tau, bank = training phrases of each fold (val phrases unseen)
     results = {}
     for tau in TAUS:
@@ -893,7 +951,7 @@ def cmd_full(args):
             model.load_state_dict(torch.load(WORK / f"model_seed{s}.pt", map_location=DEV))
             model.eval()
         else:
-            model = train_model(cache, t2_all, t1_all, len(sign_list), vocab_index, args.epochs, 1000 + s, log=f"seed {s}")
+            model = train_model(cache, t2_all, t1_all, len(sign_list), vocab_index, args.epochs, 1000 + s + int(os.environ.get("NSL_SEED_OFF", "0")), log=f"seed {s}")
             torch.save(model.state_dict(), WORK / f"model_seed{s}.pt")
         sl, _, em = predict(model, qcache, [int(x) for x in te2.sequence_id], L_T2)
         _, _, em_tr = predict(model, cache, [x for x, _, _ in t2_all], L_T2)
@@ -1025,6 +1083,7 @@ if __name__ == "__main__":
     c.add_argument("--shift-aug", action="store_true", help="Final: test-condition augmentation")
     c.add_argument("--shift-eval", action="store_true", help="Final: score T2 hold-outs under simulated test conditions")
     c.add_argument("--arch", choices=["convtf", *BACKBONES], default="convtf", help="Final: encoder backbone")
+    c.add_argument("--dump", action="store_true", help="Final: save fold embeddings and T1 word logits to NSL_WORK/oof<tag>.npz")
     fl = sp.add_parser("full")
     fl.add_argument("--epochs", type=int, default=80)
     fl.add_argument("--seeds", type=int, default=3)
