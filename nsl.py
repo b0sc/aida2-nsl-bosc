@@ -888,9 +888,47 @@ def mask_pose(cache):
     return out
 
 
+def _face_shoulder_offset(x, m):
+    """19 Dec: per-clip median (face-mesh centre - pose shoulder midpoint), cache units; None if too few frames."""
+    ok = m[:, 1] & m[:, 2] & m[:, 49:77].all(1)
+    if ok.sum() < 3:
+        return None
+    x = x[ok, :, :2].astype(np.float32)
+    return np.median(x[:, 49:77].mean(1) - (x[:, 1] + x[:, 2]) / 2, 0)
+
+
+def shoulder_repair(cache, t1, t2, test):
+    """19 Dec: in the TEST clips the pose shoulders are misplaced relative to the face and hands (signer 2: hands stable vs
+    the face but ~1 face width off vs the shoulders; face/shoulder width ratio unchanged). Shift hands + face of each test
+    clip by (its face-shoulder offset - its signer's median training offset), i.e. put the shoulders where that signer's
+    face says they are. Label-free (test landmarks + participant_id); training clips untouched."""
+    tr = pd.concat([t1[["sequence_id", "participant_id"]], t2[["sequence_id", "participant_id"]]])
+    target = {}
+    for p, g in tr.groupby("participant_id"):
+        o = [v for v in (_face_shoulder_offset(*cache[int(s_)]) for s_ in g.sequence_id) if v is not None]
+        if o:
+            target[p] = np.median(o, 0)
+    out, shifts = dict(cache), []
+    for sid, pid in zip(test.sequence_id, test.participant_id):
+        x, m = cache[int(sid)]
+        o = _face_shoulder_offset(x, m)
+        if o is None or pid not in target:
+            continue
+        d = o - target[pid]
+        x = x.astype(np.float32).copy()
+        x[:, 7:, :2] -= d
+        x[~m] = 0
+        out[int(sid)] = (x.astype(np.float16), m)
+        shifts.append(float(np.linalg.norm(d)))
+    print(f"shoulder-repair: shifted {len(shifts)}/{len(test)} test clips, median |shift| {np.median(shifts):.2f} shoulder widths", flush=True)
+    return out
+
+
 def setup():
     t1, t2, test, labels = load_tables()
     cache = torch.load(WORK / "cache.pt", weights_only=False)
+    if os.environ.get("NSL_SHREPAIR") == "1":  # 19 Dec: test pose shoulders misplaced -> re-anchor on the face
+        cache = shoulder_repair(cache, t1, t2, test)
     if os.environ.get("NSL_NOPOSE") == "1":  # 17 Dec: never use the unreliable pose points (nose, elbows, wrists)
         cache = mask_pose(cache)
     if os.environ.get("NSL_POSEFIX") == "1":
@@ -958,6 +996,40 @@ def cmd_cv(args):
         _, _, em_tr = predict(model, cache, [s for s, _, _ in t2_tr], L_T2)
         tr_lab = np.array([i for _, i, _ in t2_tr])
         dump |= {f"va_em{f}": em_va, f"tr_em{f}": em_tr}
+        if os.environ.get("NSL_SHCV") == "1":  # 19 Dec: simulate the test shoulder misplacement (hands+face shifted 0.41 sw) and its repair
+            tgt = {}
+            for p_, g_ in pd.concat([t1[["sequence_id", "participant_id"]], t2[["sequence_id", "participant_id"]]]).groupby("participant_id"):
+                o_ = [v for v in (_face_shoulder_offset(*cache[int(s_)]) for s_ in g_.sequence_id) if v is not None]
+                if o_:
+                    tgt[p_] = np.median(o_, 0)
+            hrng = np.random.default_rng(999 + f)
+            def _shift(src, rows):
+                sh, fx = {}, {}
+                for sid_, pid_ in rows:
+                    x_, m_ = src[sid_]
+                    a_ = hrng.uniform(0, 2 * np.pi)
+                    x_ = x_.astype(np.float32).copy()
+                    x_[:, 7:, :2] += 0.41 * np.array([np.cos(a_), np.sin(a_)], np.float32)
+                    x_[~m_] = 0
+                    sh[sid_] = (x_.astype(np.float16), m_)
+                    o_ = _face_shoulder_offset(x_, m_)
+                    if o_ is not None and pid_ in tgt:
+                        x_ = x_.copy()
+                        x_[:, 7:, :2] -= o_ - tgt[pid_]
+                        x_[~m_] = 0
+                    fx[sid_] = (x_.astype(np.float16), m_)
+                return sh, fx
+            rows2 = [(int(a_), b_) for a_, b_ in zip(t2_va.sequence_id, t2_va.participant_id)]
+            sh2, fx2 = _shift(qcache, rows2)
+            dump[f"va_em{f}_shift"] = predict(model, sh2, [r[0] for r in rows2], L_T2)[2]
+            dump[f"va_em{f}_shfix"] = predict(model, fx2, [r[0] for r in rows2], L_T2)[2]
+            if SHIFT3:
+                rows1 = [(int(a_), b_) for a_, b_ in zip(va.sequence_id, va.participant_id)]
+                crng2 = np.random.default_rng(777 + f)
+                c1b = {r[0]: pose_corrupt(*cache[r[0]], crng2, lh_drop=0.0) for r in rows1}
+                sh1, fx1 = _shift(c1b, rows1)
+                for nm_, cc_ in (("shift", sh1), ("shfix", fx1)):
+                    dump.setdefault(f"t1_wl_{nm_}", np.zeros((len(t1), len(vocab_index)), np.float32))[folds == f] = predict(model, cc_, [r[0] for r in rows1], L_T1)[1]
         if MV > 0:  # 19 Dec: multi-view gallery / query embeddings
             dump[f"va_em{f}_mv"] = predict_mv(model, qcache, [int(s) for s in t2_va.sequence_id], L_T2, MV, 4242 + f)
             dump[f"tr_em{f}_mv"] = predict_mv(model, cache, [s for s, _, _ in t2_tr], L_T2, MV, 4343 + f)
