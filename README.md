@@ -38,6 +38,8 @@ The final score is the mean of the T1 and T2 scores.
 
 ★ = our two selected final submissions. X35b and X28 differ only in seeds, so the gap between them (0.0008) is our measured leaderboard noise floor.
 
+**Pitch deck:** [`docs/TeamBOSC_AiDA2026_NSL_Pitch.pdf`](docs/TeamBOSC_AiDA2026_NSL_Pitch.pdf) (13 slides, 5-minute final presentation).
+
 ## Method
 
 **1. Features.**
@@ -75,7 +77,8 @@ We reproduced each repair's fault on held-out training clips and kept the repair
 ├── validate_sub.py           # Pre-upload submission checks
 ├── *_cv.py                   # Validation experiments, one per idea
 ├── proxy_*.py, audit_*.py    # Label-free test-shift audits
-└── runs/*.sh                 # Training and build scripts for each submission
+├── runs/*.sh                 # Training and build scripts for each submission
+└── docs/                     # Final pitch deck (PDF)
 ```
 
 ## Getting Started
