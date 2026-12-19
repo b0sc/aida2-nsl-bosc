@@ -68,9 +68,18 @@ def clean(s):
 
 
 # ── preprocessing ────────────────────────────────────────────────────────────
-def load_seq(path):
+def load_seq(path, zfix=0.0):
+    """zfix (19 Dec): TEST files store absolute hand/face z; training has hand z relative to the wrist and face z centred per frame.
+    zfix=1 moves test z into the training convention (training clips unchanged); -1 = wrong-way control (doubles the offset)."""
     with np.load(DATA / path, allow_pickle=False) as a:
         pose, lh, rh, face = a["pose"][..., :3], a["left_hand"], a["right_hand"], a["face"]
+    if zfix:
+        lh, rh, face = lh.copy(), rh.copy(), face.copy()
+        for h in (lh, rh):
+            pr = np.abs(h).sum((1, 2)) > 0
+            h[pr, :, 2] -= zfix * h[pr, :1, 2]
+        pr = np.abs(face).sum((1, 2)) > 0
+        face[pr, :, 2] -= zfix * face[pr, :, 2].mean(1, keepdims=True)
     T = pose.shape[0]
     pm, lm, rm, fm = [np.abs(x).sum((1, 2)) > 0 for x in (pose, lh, rh, face)]
     xyz = np.concatenate([pose[:, POSE], lh, rh, face[:, FACE]], 1).astype(np.float32)
@@ -108,6 +117,28 @@ def mirror(xyz, m):
     return xyz, m[:, MIRROR]
 
 
+YAWAUG = float(os.environ.get("NSL_YAWAUG", "0"))  # 19 Dec: train-time camera-yaw augmentation, max |deg| (test cameras turned 24-37 deg)
+
+
+def yaw_view(xyz, m, d):
+    """19 Dec: simulate a camera turned by d deg about the vertical axis after shoulder-width normalisation (inverse of
+    deyaw_repair): local hand shapes and the face rotate by d, global y/z offsets about the face centre inflate by 1/cos(d)."""
+    fm = m[:, 49:77].all(1)
+    if fm.sum() < 1:
+        return xyz
+    r = np.radians(-d); cs = np.cos(r)
+    R = np.array([[np.cos(r), 0, -np.sin(r)], [0, 1, 0], [np.sin(r), 0, np.cos(r)]], np.float32)
+    x = xyz.astype(np.float32).copy(); c = x[:, 49:77].mean(1); c[~fm] = np.median(c[fm], 0)
+    g = np.array([1, 1 / cs, 1 / cs], np.float32)
+    x[:, 49:77] = c[:, None] + ((x[:, 49:77] - c[:, None]) / cs) @ R.T
+    for off in (7, 28):
+        w = x[:, off:off + 1].copy()
+        x[:, off:off + 21] = c[:, None] + (w - c[:, None]) * g + ((x[:, off:off + 21] - w) / cs) @ R.T
+    x[:, :7] = c[:, None] + (x[:, :7] - c[:, None]) * g
+    x[~m] = 0
+    return x
+
+
 def augment(xyz, m, rng, keep_all=False):
     """keep_all (D30): no temporal crop / time mask, so every signed word stays in a T1 clip."""
     xyz = xyz.astype(np.float32).copy()
@@ -121,6 +152,8 @@ def augment(xyz, m, rng, keep_all=False):
         lo, hi = (0.5, 1.5) if ABL["aug2"] else (0.7, 1.3)  # D33: wider speed range
         idx = np.rint(np.linspace(0, T0 - 1, max(4, int(T0 * rng.uniform(lo, hi))))).astype(int)
         xyz, m = xyz[idx], m[idx]
+    if YAWAUG > 0 and rng.random() < 0.5:  # 19 Dec
+        xyz = yaw_view(xyz, m, rng.uniform(-YAWAUG, YAWAUG))
     T = len(xyz)
     if T > 8 and not keep_all:
         n = max(6, int(T * rng.uniform(0.8, 1.0)))
@@ -909,7 +942,9 @@ def shoulder_repair(cache, t1, t2, test):
         if o:
             target[p] = np.median(o, 0)
     out, shifts = dict(cache), []
-    for sid, pid in zip(test.sequence_id, test.participant_id):
+    task = os.environ.get("NSL_SHREPAIR_TASK", "both")  # 19 Dec: t2 = recognition clips only (CV: shift hurts T2 -0.012, repair recovers it; T1 unaffected)
+    rows = test if task == "both" else test[test.task_type == ("recognition" if task == "t2" else "translation")]
+    for sid, pid in zip(rows.sequence_id, rows.participant_id):
         x, m = cache[int(sid)]
         o = _face_shoulder_offset(x, m)
         if o is None or pid not in target:
@@ -920,13 +955,106 @@ def shoulder_repair(cache, t1, t2, test):
         x[~m] = 0
         out[int(sid)] = (x.astype(np.float16), m)
         shifts.append(float(np.linalg.norm(d)))
-    print(f"shoulder-repair: shifted {len(shifts)}/{len(test)} test clips, median |shift| {np.median(shifts):.2f} shoulder widths", flush=True)
+    print(f"shoulder-repair ({task}): shifted {len(shifts)}/{len(test)} test clips, median |shift| {np.median(shifts):.2f} shoulder widths", flush=True)
+    return out
+
+
+def _face_yaw(x, m):
+    """19 Dec: per-clip median head yaw (deg) from the PCA plane normal of the 3D face points; None if too few frames."""
+    fm = m[:, 49:77].all(1)
+    if fm.sum() < 3:
+        return None
+    F = x[fm][:, 49:77].astype(np.float64); ys = []
+    for f in F[:: max(1, len(F) // 12)]:
+        n = np.linalg.svd(f - f.mean(0))[2][-1]
+        n = -n if n[2] < 0 else n
+        ys.append(np.degrees(np.arctan2(n[0], n[2])))
+    return float(np.median(ys))
+
+
+def deyaw_repair(cache, t1, t2, test):
+    """19 Dec: test videos are filmed from the side (main test signers: yaw -24 / +37 deg vs ~+1..+5 in training, from the face
+    plane normal). Shoulder-width normalisation then inflates everything by 1/cos(yaw). Per test clip with relative yaw d
+    (clip yaw - signer's median training yaw): scale by cos(d) about the face centre, rotate the local hand shapes (about the
+    wrist) and the face (about its centre) by -d around the vertical axis, and un-foreshorten global x offsets (planar assumption).
+    NSL_DEYAW_FRAC scales d. Label-free (test landmarks + participant_id); training clips untouched."""
+    tr = pd.concat([t1[["sequence_id", "participant_id"]], t2[["sequence_id", "participant_id"]]])
+    target = {p: np.median([v for v in (_face_yaw(*cache[int(s_)]) for s_ in g.sequence_id) if v is not None]) for p, g in tr.groupby("participant_id")}
+    frac = float(os.environ.get("NSL_DEYAW_FRAC", "1"))
+    task = os.environ.get("NSL_DEYAW_TASK", "both")
+    rows = test if task == "both" else test[test.task_type == ("recognition" if task == "t2" else "translation")]
+    out, ds = dict(cache), []
+    for sid, pid in zip(rows.sequence_id, rows.participant_id):
+        x, m = cache[int(sid)]; y = _face_yaw(x, m)
+        if y is None or pid not in target:
+            continue
+        d = frac * (y - target[pid]); r = np.radians(d); cs = np.cos(r)
+        R = np.array([[np.cos(r), 0, -np.sin(r)], [0, 1, 0], [np.sin(r), 0, np.cos(r)]], np.float32)
+        x = x.astype(np.float32).copy(); fm = m[:, 49:77].all(1)
+        c = x[:, 49:77].mean(1); c[~fm] = np.median(c[fm], 0)               # per-frame face centre
+        g = np.array([1, cs, cs], np.float32)
+        if os.environ.get("NSL_DEYAW_MODE", "full") == "global":  # 19 Dec: only undo the 1/cos y/z inflation, no 3D rotation
+            x[:, :77] = c[:, None] + (x[:, :77] - c[:, None]) * g
+            x[~m] = 0
+            out[int(sid)] = (x.astype(np.float16), m); ds.append(abs(d))
+            continue
+        x[:, 49:77] = c[:, None] + ((x[:, 49:77] - c[:, None]) * cs) @ R.T
+        for off in (7, 28):
+            w = x[:, off:off + 1].copy()
+            x[:, off:off + 21] = c[:, None] + (w - c[:, None]) * g + ((x[:, off:off + 21] - w) * cs) @ R.T
+        x[:, :7] = c[:, None] + (x[:, :7] - c[:, None]) * g
+        x[~m] = 0
+        out[int(sid)] = (x.astype(np.float16), m); ds.append(abs(d))
+    print(f"deyaw-repair ({task}, frac {frac}): rotated {len(ds)}/{len(test)} test clips, median |yaw change| {np.median(ds):.1f} deg", flush=True)
+    return out
+
+
+def smooth_clip(x, m, sigma):
+    """19 Dec: Gaussian temporal smoothing of every joint within its runs of present frames (missing frames untouched)."""
+    if sigma <= 0 or len(x) < 3:
+        return x
+    r = int(np.ceil(3 * sigma)); k = np.exp(-0.5 * (np.arange(-r, r + 1) / sigma) ** 2).astype(np.float32)
+    x = x.astype(np.float32).copy(); mf = m.astype(np.float32)
+    for j in range(x.shape[1]):
+        if not m[:, j].any():
+            continue
+        w = np.convolve(mf[:, j], k, mode="same")
+        for c in range(3):
+            v = np.convolve(x[:, j, c] * mf[:, j], k, mode="same")
+            x[:, j, c] = np.where(m[:, j], v / np.maximum(w, 1e-6), 0)
+    return x
+
+
+def smooth_repair(cache, test):
+    """19 Dec: test landmarks carry 4-9x the frame-to-frame jitter of training (audit_a_*.py); smooth TEST clips only.
+    NSL_SMOOTH = sigma in frames; NSL_SMOOTH_TASK = t1|t2|both."""
+    sg = float(os.environ.get("NSL_SMOOTH", "0")); task = os.environ.get("NSL_SMOOTH_TASK", "both")
+    rows = test if task == "both" else test[test.task_type == ("recognition" if task == "t2" else "translation")]
+    out = dict(cache)
+    for sid in rows.sequence_id:
+        x, m = cache[int(sid)]; out[int(sid)] = (smooth_clip(x, m, sg).astype(np.float16), m)
+    print(f"smooth-repair ({task}): sigma {sg} on {len(rows)}/{len(test)} test clips", flush=True)
+    return out
+
+
+def zfix_repair(cache, test, k=1.0):
+    """19 Dec: rebuild TEST cache entries with the training z convention (load_seq zfix)."""
+    out = dict(cache)
+    for sid, path in zip(test.sequence_id, test.path):
+        out[int(sid)] = load_seq(path, zfix=k)
+    print(f"zfix-repair (k={k}): rebuilt {len(test)} test clips", flush=True)
     return out
 
 
 def setup():
     t1, t2, test, labels = load_tables()
     cache = torch.load(WORK / "cache.pt", weights_only=False)
+    if os.environ.get("NSL_ZFIX") == "1":  # 19 Dec: test z convention -> training convention (first: rebuilds from raw files)
+        cache = zfix_repair(cache, test)
+    if float(os.environ.get("NSL_SMOOTH", "0")) > 0:  # 19 Dec: de-jitter test clips first
+        cache = smooth_repair(cache, test)
+    if os.environ.get("NSL_DEYAW") == "1":  # 19 Dec: test cameras turned 24-37 deg -> frontalise (before the shoulder repair)
+        cache = deyaw_repair(cache, t1, t2, test)
     if os.environ.get("NSL_SHREPAIR") == "1":  # 19 Dec: test pose shoulders misplaced -> re-anchor on the face
         cache = shoulder_repair(cache, t1, t2, test)
     if os.environ.get("NSL_NOPOSE") == "1":  # 17 Dec: never use the unreliable pose points (nose, elbows, wrists)
@@ -996,6 +1124,12 @@ def cmd_cv(args):
         _, _, em_tr = predict(model, cache, [s for s, _, _ in t2_tr], L_T2)
         tr_lab = np.array([i for _, i, _ in t2_tr])
         dump |= {f"va_em{f}": em_va, f"tr_em{f}": em_tr}
+        if os.environ.get("NSL_YAWCV") == "1":  # 19 Dec: hold-outs seen through a camera turned 20-37 deg (random side)
+            yrng = np.random.default_rng(777 + f); ycache = dict(qcache)
+            for sid in t2_va.sequence_id:
+                x_, m_ = qcache[int(sid)]
+                ycache[int(sid)] = (yaw_view(x_, m_, yrng.choice([-1, 1]) * yrng.uniform(20, 37)).astype(np.float16), m_)
+            dump[f"va_em{f}_yaw"] = predict(model, ycache, [int(s) for s in t2_va.sequence_id], L_T2)[2]
         if os.environ.get("NSL_SHCV") == "1":  # 19 Dec: simulate the test shoulder misplacement (hands+face shifted 0.41 sw) and its repair
             tgt = {}
             for p_, g_ in pd.concat([t1[["sequence_id", "participant_id"]], t2[["sequence_id", "participant_id"]]]).groupby("participant_id"):

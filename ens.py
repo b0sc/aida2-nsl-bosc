@@ -68,8 +68,9 @@ for spec in a.models + a.t2_only_models + a.t1_only_models:  # D40: "model.pt@an
     t2_ok = spec not in a.t1_only_models
     f, _, opts = spec.partition("@")
     opts = set(opts.split(",")) - {""}
-    assert opts <= {"angles", "noface", "trim", "d384", "nopose", *nsl.BACKBONES}, f"unknown model option {opts}"
+    assert opts <= {"angles", "noface", "trim", "d384", "nopose", "cos", *nsl.BACKBONES}, f"unknown model option {opts}"
     nsl.CFG["arch"] = next(iter(opts & set(nsl.BACKBONES)), "convtf")
+    nsl.CFG["cos"] = a.cos or "cos" in opts  # 19 Dec: per-model CosFace head tag ("model.pt@nopose,cos")
     nsl.ABL["angles"], nsl.ABL["no_face"] = "angles" in opts, "noface" in opts
     nsl.DIN = nsl.NJ * 3 * 2 + 42 * 3 + 4 + (30 if "angles" in opts else 0)
     model = nsl.Net(len(sign_list), len(vocab_index), **({"d": 384} if "d384" in opts else {})).to(nsl.DEV)
