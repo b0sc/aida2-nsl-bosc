@@ -74,7 +74,7 @@ for spec in a.models + a.t2_only_models + a.t1_only_models:  # D40: "model.pt@an
     t2_ok = spec not in a.t1_only_models
     f, _, opts = spec.partition("@")
     opts = set(opts.split(",")) - {""}
-    assert opts <= {"angles", "noface", "trim", "d384", "nopose", "cos", *nsl.BACKBONES}, f"unknown model option {opts}"
+    assert opts <= {"angles", "noface", "trim", "d384", "nopose", "cos", "yaw", "y40", *nsl.BACKBONES}, f"unknown model option {opts}"
     nsl.CFG["arch"] = next(iter(opts & set(nsl.BACKBONES)), "convtf")
     nsl.CFG["cos"] = a.cos or "cos" in opts  # 19 Dec: per-model CosFace head tag ("model.pt@nopose,cos")
     nsl.ABL["angles"], nsl.ABL["no_face"] = "angles" in opts, "noface" in opts
@@ -84,7 +84,10 @@ for spec in a.models + a.t2_only_models + a.t1_only_models:  # D40: "model.pt@an
     c1 = cache
     if "nopose" in opts:  # 18 Dec: model trained with NSL_NOPOSE=1 (pose nose/elbows/wrists masked); DTW/trim keep full landmarks
         t2c, c1 = nsl.mask_pose(t2c), nsl.mask_pose(cache)
-    model.load_state_dict(torch.load(f, map_location="cpu"))
+    sd, ms = torch.load(f, map_location="cpu"), model.state_dict()
+    if not t1_ok:  # 19 Dec: T2-only models trained on filtered T1 data (NSL_DROPSIG) have a smaller word head; it is unused for T2
+        sd = {k: v for k, v in sd.items() if not (k.startswith("word.") and v.shape != ms[k].shape)}
+    model.load_state_dict(sd, strict=len(sd) == len(ms))
     model.eval()
     if t2_ok:
         sl, _, em = nsl.predict(model, t2c, [int(x) for x in te2.sequence_id], nsl.L_T2)
@@ -94,13 +97,45 @@ for spec in a.models + a.t2_only_models + a.t1_only_models:  # D40: "model.pt@an
     if t2_ok and a.dtw:
         same = (np.asarray(te2.participant_id.values, dtype=object)[:, None]
                 == np.asarray(g_pid, dtype=object)[None, :]).astype(np.float32)
-        S += dtw_t2.fused_class_scores(em, em_tr, tr_lab, len(sign_list), dist, a.dtw, same, a.same_pen) / n_t2
+        S += dtw_t2.fused_class_scores(em, em_tr, tr_lab, len(sign_list), dist, a.dtw, same, a.same_pen) / n_t2 * (float(os.environ.get("NSL_Y40_W", os.environ.get("NSL_YAW_W", "1"))) if "y40" in opts else float(os.environ.get("NSL_YAW_W", "1")) if "yaw" in opts else float(os.environ.get("NSL_STD_W", "1")))  # 19 Dec (Linux): per-group weights std / yaw(25) / y40  # 19 Dec (Mac): weight of yaw-augmented T2 models (tag @...,yaw)
     elif t2_ok:
         S += nsl.class_scores(sl, em, em_tr, tr_lab, len(sign_list))[base] / n_t2
     if t1_ok:
         W += wl / n_t1
 nsl.ABL["angles"], nsl.ABL["no_face"] = False, False  # D40: restore defaults after per-model feature options
 nsl.DIN = nsl.NJ * 3 * 2 + 42 * 3 + 4
+if os.environ.get("NSL_HANDSIG"):  # 19 Dec (approaches 1/2/4): hand-curve path / PCA-codeword hist+Jaccard re-rank, "kind:lambda" kind in path|pcajac|all
+    import hand_sig as H
+    from sklearn.decomposition import PCA
+    from sklearn.cluster import MiniBatchKMeans
+    kind, *lams = os.environ["NSL_HANDSIG"].split(":"); lam = float(lams[0])  # "mix:l2:l1" = l2 * PCA-hist/Jaccard + l1 * curve (x29_cv.py)
+    gid = [x for x, _ in t2_all]; rot = os.environ.get("NSL_HANDSIG_ROT", "none"); GF = [H.clip_feats(*cache[x], rot=rot) for x in gid]; QF = [H.clip_feats(*cache[int(x)], rot=rot) for x in te2.sequence_id]  # 19 Dec: rot = hand frame for the codebook (path unaffected)
+    def zr(D):
+        D = np.where(np.isfinite(D), D, np.nan); return np.nan_to_num((D - np.nanmean(D, 1, keepdims=True)) / (np.nanstd(D, 1, keepdims=True) + 1e-6), nan=0.0)
+    def to_class(Dc):
+        out = np.full((Dc.shape[0], len(sign_list)), np.inf)
+        for j, c in enumerate(tr_lab):
+            out[:, c] = np.minimum(out[:, c], Dc[:, j])
+        return out
+    has = np.isin(np.arange(len(sign_list)), tr_lab); Zs = []
+    if kind in ("path", "all", "mix"):
+        P = lambda F: F["path"].ravel() if F else np.zeros(2 * H.L)
+        gP, qP = np.stack([P(F) for F in GF]), np.stack([P(F) for F in QF])
+        Zs.append(zr(np.where(has, to_class(((qP[:, None] - gP[None]) ** 2).sum(-1)), np.nan)))
+    if kind in ("pcajac", "all", "mix"):
+        fr = np.concatenate([F["shape"][::3] for F in GF if F is not None]); pca = PCA(16, random_state=0).fit(fr)
+        km = {k: MiniBatchKMeans(k, random_state=0, n_init=3, batch_size=4096).fit(pca.transform(fr)) for k in (32, 64)}
+        hist = lambda F, k: np.full(k, 1.0 / k) if F is None else np.bincount(km[k].predict(pca.transform(F["shape"])), minlength=k) / len(F["shape"])
+        gH = {k: np.stack([hist(F, k) for F in GF]) for k in km}; qH = {k: np.stack([hist(F, k) for F in QF]) for k in km}
+        hi = 1 - np.minimum(qH[64][:, None], gH[64][None]).sum(-1)
+        qs, gs = qH[32] > 0.05, gH[32] > 0.05
+        jc = 1 - (qs[:, None] & gs[None]).sum(-1) / np.maximum((qs[:, None] | gs[None]).sum(-1), 1)
+        Zs += [zr(np.where(has, to_class(hi), np.nan)), zr(np.where(has, to_class(jc), np.nan))]
+    Zc = sum(Zs) / len(Zs)
+    if kind == "mix":
+        Zc = float(lams[0]) * (Zs[1] + Zs[2]) / 2 + float(lams[1]) * Zs[0]; lam = 1.0
+    S = S - lam * Zc * np.std(S[:, has], 1, keepdims=True)
+    print(f"NSL_HANDSIG {kind} lam {lam}: {len(Zs)} signals, gallery feats missing {sum(F is None for F in GF)}, test missing {sum(F is None for F in QF)}", flush=True)
 t2_pred = [sign_list[i] for i in nsl.decide(S, assign)]
 B = nsl.bank_word_matrix(bank, vocab_index)
 B = B / np.maximum(B.sum(1, keepdims=True), 1) ** a.gamma
