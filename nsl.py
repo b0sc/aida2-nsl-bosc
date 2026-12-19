@@ -57,6 +57,12 @@ def load_tables():
     test = pd.read_csv(DATA / "test.csv")
     labels = json.loads((DATA / "sign_to_prediction_index_map.json").read_text(encoding="utf-8"))
     t1["phrase"] = t1.phrase.map(clean)
+    if os.environ.get("NSL_DROPSIG") == "1":  # 19 Dec (approach 3): drop minority signers' TRAINING clips (T2 < MIN2 clips, T1 < MIN1 clips)
+        m2, m1 = int(os.environ.get("NSL_DROPSIG_MIN2", "50")), int(os.environ.get("NSL_DROPSIG_MIN1", "5"))
+        c2, c1 = t2.participant_id.value_counts(), t1.participant_id.value_counts()
+        t2 = t2[t2.participant_id.map(c2) >= m2].reset_index(drop=True)
+        t1 = t1[t1.participant_id.map(c1) >= m1].reset_index(drop=True)
+        print(f"NSL_DROPSIG: kept T2 {len(t2)} clips / {t2.sign.nunique()} classes, T1 {len(t1)} clips", flush=True)
     return t1, t2, test, labels
 
 

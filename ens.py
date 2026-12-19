@@ -1,3 +1,4 @@
+import os
 """Ensemble saved full models (any epochs/seeds) into one submission; no retraining.
 
 Usage: python ens.py --models a.pt b.pt ... --t2-mode knn+assign --tau 1 --out work/x.csv [--tta]
@@ -43,6 +44,11 @@ trimmed = dict(cache)
 for x in [*t2.sequence_id, *test.sequence_id[test.task_type == "recognition"]]:
     trimmed[int(x)] = nsl.trim_idle(*cache[int(x)])
 t2_all = [(int(r.sequence_id), sign_index[r.sign]) for r in t2.itertuples()]
+dtw_src = trimmed if a.dtw_trim else cache
+if os.environ.get("NSL_DTW_DEYAW") == "1":  # 19 Dec: T2 DTW queries de-yawed (test cameras turned 24-37 deg rotate the palm normals); embeddings untouched
+    os.environ["NSL_DEYAW_TASK"] = "t2"; _dy = nsl.deyaw_repair(cache, t1, t2, test); dtw_src = dict(dtw_src)
+    for x in test.sequence_id[test.task_type == "recognition"]:
+        dtw_src[int(x)] = nsl.trim_idle(*_dy[int(x)]) if a.dtw_trim else _dy[int(x)]
 g_pid = list(t2.participant_id.values)
 if a.extra_gallery:  # 19 Dec: mined T1 windows get negative ids; raw window for both cache and trimmed (already tight)
     import json as _json
@@ -59,7 +65,7 @@ te2, te1 = test[test.task_type == "recognition"], test[test.task_type == "transl
 S = np.zeros((len(te2), len(sign_list)))
 if a.dtw:
     import dtw_t2
-    dist = dtw_t2.dtw_distances(trimmed if a.dtw_trim else cache, list(te2.sequence_id), [x for x, _ in t2_all], palm=a.dtw_palm, elbow=not a.dtw_noelbow, spread=a.dtw_spread)
+    dist = dtw_t2.dtw_distances(dtw_src, list(te2.sequence_id), [x for x, _ in t2_all], palm=a.dtw_palm, elbow=not a.dtw_noelbow, spread=a.dtw_spread)
 W = np.zeros((len(te1), len(vocab_index)))
 n_t2 = len(a.models) + len(a.t2_only_models)
 n_t1 = len(a.models) + len(a.t1_only_models)
