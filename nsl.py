@@ -1130,6 +1130,36 @@ def cmd_cv(args):
                 x_, m_ = qcache[int(sid)]
                 ycache[int(sid)] = (yaw_view(x_, m_, yrng.choice([-1, 1]) * yrng.uniform(20, 37)).astype(np.float16), m_)
             dump[f"va_em{f}_yaw"] = predict(model, ycache, [int(s) for s in t2_va.sequence_id], L_T2)[2]
+            # 19 Dec: + de-yawed versions (full 3D, per-signer training target) and the same for T1 hold-outs
+            _f2 = pd.DataFrame({"sequence_id": t2_va.sequence_id.values, "participant_id": t2_va.participant_id.values, "task_type": "recognition"})
+            yfix = deyaw_repair(ycache, t1, t2, _f2)
+            dump[f"va_em{f}_yawfix"] = predict(model, yfix, [int(s) for s in t2_va.sequence_id], L_T2)[2]
+            yc1 = dict(cache)
+            for sid in va.sequence_id:
+                x_, m_ = cache[int(sid)]
+                yc1[int(sid)] = (yaw_view(x_, m_, yrng.choice([-1, 1]) * yrng.uniform(20, 37)).astype(np.float16), m_)
+            _f1 = pd.DataFrame({"sequence_id": va.sequence_id.values, "participant_id": va.participant_id.values, "task_type": "translation"})
+            yf1 = deyaw_repair(yc1, t1, t2, _f1); q1y = [int(x) for x in va.sequence_id]
+            for nm_, cc_ in (("yaw", yc1), ("yawfix", yf1)):
+                dump.setdefault(f"t1_wl_{nm_}", np.zeros((len(t1), len(vocab_index)), np.float32))[folds == f] = predict(model, cc_, q1y, L_T1)[1]
+        if os.environ.get("NSL_ZCV") == "1":  # 19 Dec: hold-outs get the REAL test z-convention offsets (test raw - zfixed, random test clip of the same task)
+            if "_zdel" not in globals():
+                _fx = zfix_repair(cache, test)
+                globals()["_zdel"] = {tk: [(cache[int(s_)][0][:, 7:77, 2].astype(np.float32) - _fx[int(s_)][0][:, 7:77, 2].astype(np.float32))
+                                           for s_ in test.sequence_id[test.task_type == tk]] for tk in ("recognition", "translation")}
+            zrng = np.random.default_rng(31 + f)
+            def _zabs(src, sids_, tk):
+                out_ = {}
+                for sid_ in sids_:
+                    x_, m_ = src[sid_]; dl = _zdel[tk][int(zrng.integers(len(_zdel[tk])))]
+                    ix_ = np.rint(np.linspace(0, len(dl) - 1, len(x_))).astype(int)
+                    x_ = x_.astype(np.float32).copy(); x_[:, 7:77, 2] += dl[ix_]; x_[~m_] = 0
+                    out_[sid_] = (np.clip(x_, -10, 10).astype(np.float16), m_)
+                return out_
+            q2_ = [int(x) for x in t2_va.sequence_id]
+            dump[f"va_em{f}_zabs"] = predict(model, _zabs(qcache, q2_, "recognition"), q2_, L_T2)[2]
+            q1_ = [int(x) for x in va.sequence_id]
+            dump.setdefault("t1_wl_zabs", np.zeros((len(t1), len(vocab_index)), np.float32))[folds == f] = predict(model, _zabs(cache, q1_, "translation"), q1_, L_T1)[1]
         if os.environ.get("NSL_SHCV") == "1":  # 19 Dec: simulate the test shoulder misplacement (hands+face shifted 0.41 sw) and its repair
             tgt = {}
             for p_, g_ in pd.concat([t1[["sequence_id", "participant_id"]], t2[["sequence_id", "participant_id"]]]).groupby("participant_id"):
