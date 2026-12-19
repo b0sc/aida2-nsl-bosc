@@ -162,6 +162,38 @@ def augment(xyz, m, rng, keep_all=False):
     return xyz, m
 
 
+MV = int(os.environ.get("NSL_MV", "0"))  # 19 Dec: cv --dump also saves multi-view embeddings (original + MV mild views, averaged)
+
+
+def mild_view(xyz, m, rng):
+    """19 Dec: a mild test-time view: speed 0.85-1.15x, crop to 90-100%, rotation +-6 deg, scale +-5%; no masking."""
+    xyz = xyz.astype(np.float32).copy()
+    T0 = len(xyz)
+    if T0 > 4:
+        idx = np.rint(np.linspace(0, T0 - 1, max(4, int(T0 * rng.uniform(0.85, 1.15))))).astype(int)
+        xyz, m = xyz[idx], m[idx]
+    T = len(xyz)
+    if T > 8:
+        n = max(6, int(T * rng.uniform(0.9, 1.0)))
+        s0 = int(rng.integers(0, T - n + 1))
+        xyz, m = xyz[s0:s0 + n], m[s0:s0 + n]
+    a = rng.uniform(-0.1, 0.1)
+    R = np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]], np.float32)
+    xyz[..., :2] = (xyz[..., :2] @ R.T) * rng.uniform(0.95, 1.05)
+    xyz[~m] = 0
+    return xyz, m
+
+
+def predict_mv(model, cache, sids, L, n, seed):
+    """19 Dec: L2-normalised mean of the original embedding and n mild views."""
+    rng = np.random.default_rng(seed)
+    acc = predict(model, cache, sids, L)[2]
+    for _ in range(n):
+        vc = {s_: mild_view(*cache[s_], rng) for s_ in sids}
+        acc = acc + predict(model, vc, sids, L)[2]
+    return acc / (np.linalg.norm(acc, axis=1, keepdims=True) + 1e-8)
+
+
 def test_shift(xyz, m, rng, strength=1.0):
     """Final round: imitate the measured test conditions (aggregate stats, Dec 12): left-hand detection ~45% of
     training's, camera tilted ~4.5 deg, signing ~1.2x slower. strength scales all three."""
@@ -213,6 +245,8 @@ SHIFT2 = os.environ.get("NSL_SHIFT2") == "1"  # shift-eval v2 = cam_shift instea
 CAMAUG = os.environ.get("NSL_CAMAUG") == "1"  # training aug v3 = cam_shift
 
 
+NCE_W = float(os.environ.get("NSL_NCE", "0"))  # 19 Dec: weight of a supervised contrastive (SupCon/InfoNCE) loss on T2 embeddings, 2 augmented views
+NCE_T = float(os.environ.get("NSL_NCE_T", "0.1"))  # its temperature
 SHIFT3 = os.environ.get("NSL_SHIFT3") == "1"  # shift-eval v3 = pose_corrupt (the measured test corruption)
 
 
@@ -569,6 +603,17 @@ def mbr_decode(word_logits, B, U, tau):
 
 
 # ── training ─────────────────────────────────────────────────────────────────
+def supcon_loss(z, y, t):
+    """19 Dec: supervised contrastive loss (Khosla et al. 2020). z: (N, d) embeddings, y: (N,) labels; every anchor has >= 1 positive (its other view)."""
+    z = F.normalize(z.float(), dim=-1)
+    sim = z @ z.T / t
+    eye = torch.eye(len(z), dtype=torch.bool, device=z.device)
+    sim = sim.masked_fill(eye, -1e9)
+    pos = (y[:, None] == y[None, :]) & ~eye
+    logp = sim - torch.logsumexp(sim, 1, keepdim=True)
+    return -((logp * pos).sum(1) / pos.sum(1).clamp(min=1)).mean()
+
+
 def train_model(cache, t2_items, t1_items, n_sign, vocab_index, epochs, seed, log=""):
     """t2_items: list of (sid, sign_idx); t1_items: list of (sid, phrase)."""
     torch.manual_seed(seed)
@@ -604,6 +649,8 @@ def train_model(cache, t2_items, t1_items, n_sign, vocab_index, epochs, seed, lo
             for k in range(steps_per_epoch):
                 idx = perm[k * bs2:(k + 1) * bs2]
                 x = make_batch_np(cache, [t2_items[i][0] for i in idx], L_T2, True, rng)
+                if NCE_W > 0:
+                    x = (x, make_batch_np(cache, [t2_items[i][0] for i in idx], L_T2, True, rng))
                 j = x1 = None
                 if t1_items:
                     if len(t1_order) < bs1:
@@ -629,6 +676,10 @@ def train_model(cache, t2_items, t1_items, n_sign, vocab_index, epochs, seed, lo
     model.train()
     for ep, k, idx, x, j, x1 in stream:
         if True:
+            xb = None
+            if NCE_W > 0:
+                x, xb = x
+                xb = torch.from_numpy(xb).to(DEV, non_blocking=True)
             x = torch.from_numpy(x).to(DEV, non_blocking=True)
             y = torch.tensor([t2_items[i][1] for i in idx], device=DEV)
             with torch.autocast(DEV.type, dtype=torch.float16, enabled=use_amp):
@@ -637,6 +688,12 @@ def train_model(cache, t2_items, t1_items, n_sign, vocab_index, epochs, seed, lo
                     ls, lw = model.sign(e), model.word(e)
                     pid = torch.tensor([PID[t2_items[i][0]] for i in idx], device=DEV)
                     adv_loss = F.cross_entropy(model.spk(_GradRev.apply(e)).float(), pid)
+                elif xb is not None:
+                    assert CFG["adv"] == 0
+                    e = model.embed(x)
+                    ed = model.drop(e)
+                    ls, lw = model.sign(ed), model.word(ed)
+                    nce = supcon_loss(torch.cat([e, model.embed(xb)]), torch.cat([y, y]), NCE_T)
                 else:
                     ls, lw = model(x)
                 ls, lw = ls.float(), lw.float()
@@ -650,6 +707,8 @@ def train_model(cache, t2_items, t1_items, n_sign, vocab_index, epochs, seed, lo
                 loss = loss + 0.3 * F.binary_cross_entropy_with_logits(lw, wt)
                 if CFG["adv"] > 0:
                     loss = loss + CFG["adv"] * adv_loss
+                if xb is not None:
+                    loss = loss + NCE_W * nce
                 if x1 is not None:
                     _, lw1 = model(torch.from_numpy(x1).to(DEV, non_blocking=True))
                     loss = loss + F.binary_cross_entropy_with_logits(lw1.float(), torch.from_numpy(t1_bow[j]).to(DEV)) * CFG["t1w"]
@@ -752,6 +811,24 @@ def trim_idle(xyz, m, pad=2):
     hand = m[:, LH].any(1) | m[:, RH].any(1)
     wrist = np.minimum(np.where(m[:, 5], xyz[:, 5, 1], 9), np.where(m[:, 6], xyz[:, 6, 1], 9))
     on = np.where(hand & (wrist < np.median(np.maximum(xyz[:, 3, 1], xyz[:, 4, 1])) + 0.05))[0]
+    if len(on) < 6:
+        on = np.where(hand)[0]
+    if len(on) < 6:
+        return xyz, m
+    a, b = max(0, on[0] - pad), on[-1] + pad + 1
+    return xyz[a:b], m[a:b]
+
+
+def trim_hand(xyz, m, pad=2, C=0.83447265625):
+    """19 Dec: trim_idle using HAND-model wrists (7, 28) and an elbow line = shoulder line + C (C = median train offset,
+    fixcv.py). Test pose wrists/elbows are misregistered, so trim_idle cuts test clips from wrong positions."""
+    hand = m[:, LH].any(1) | m[:, RH].any(1)
+    wrist = np.minimum(np.where(m[:, 7], xyz[:, 7, 1], 9), np.where(m[:, 28], xyz[:, 28, 1], 9))
+    ok = m[:, 1] | m[:, 2]
+    v = np.maximum(np.where(m[:, 1], xyz[:, 1, 1], -9), np.where(m[:, 2], xyz[:, 2, 1], -9))[ok]
+    if not len(v):
+        return xyz, m
+    on = np.where(hand & (wrist < np.median(v) + C + 0.05))[0]
     if len(on) < 6:
         on = np.where(hand)[0]
     if len(on) < 6:
@@ -881,6 +958,9 @@ def cmd_cv(args):
         _, _, em_tr = predict(model, cache, [s for s, _, _ in t2_tr], L_T2)
         tr_lab = np.array([i for _, i, _ in t2_tr])
         dump |= {f"va_em{f}": em_va, f"tr_em{f}": em_tr}
+        if MV > 0:  # 19 Dec: multi-view gallery / query embeddings
+            dump[f"va_em{f}_mv"] = predict_mv(model, qcache, [int(s) for s in t2_va.sequence_id], L_T2, MV, 4242 + f)
+            dump[f"tr_em{f}_mv"] = predict_mv(model, cache, [s for s, _, _ in t2_tr], L_T2, MV, 4343 + f)
         if SHIFT3:  # 17 Dec: also the label-free fixes applied to the corrupted hold-outs, and T1 under corruption
             for var in ("P1", "P2"):
                 vq = {int(x): query_variant(*qcache[int(x)], var) for x in t2_va.sequence_id}
