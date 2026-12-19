@@ -213,8 +213,44 @@ SHIFT2 = os.environ.get("NSL_SHIFT2") == "1"  # shift-eval v2 = cam_shift instea
 CAMAUG = os.environ.get("NSL_CAMAUG") == "1"  # training aug v3 = cam_shift
 
 
+SHIFT3 = os.environ.get("NSL_SHIFT3") == "1"  # shift-eval v3 = pose_corrupt (the measured test corruption)
+
+
+def pose_corrupt(xyz, m, rng, lh_drop=0.55):
+    """17 Dec: imitate the measured Final-test landmark corruption (aggregate, label-free): pose wrists and nose
+    displaced ~1.5-2.2 shoulder widths from the hand/face landmarks (T2 test median (+1.6,+0.9), T1 (-2.1,-0.2)),
+    elbows partly (upper arm/forearm 1.2-2x training length); hands and face plausible. Plus slower signing and fewer
+    left-hand detections (T2)."""
+    xyz = xyz.astype(np.float32).copy()
+    m = m.copy()
+    T0 = len(xyz)
+    idx = np.rint(np.linspace(0, T0 - 1, max(4, int(T0 * 1.2)))).astype(int)
+    xyz, m = xyz[idx], m[idx]
+    base = np.array([1.6, 0.9], np.float32) if rng.random() < 0.5 else np.array([-2.1, -0.2], np.float32)
+    t = base * rng.uniform(0.7, 1.3) + rng.normal(0, 0.25, 2).astype(np.float32)
+    xyz[:, [0, 5, 6], :2] += t
+    xyz[:, [3, 4], :2] += t * rng.uniform(0.2, 0.7)
+    drop = rng.random(len(m)) < lh_drop
+    m[drop, LH] = False
+    xyz[~m] = 0
+    return np.clip(xyz, -10, 10), m
+
+
 def eval_shift(xyz, m, rng):
+    if SHIFT3:
+        return pose_corrupt(xyz, m, rng)
     return cam_shift(xyz, m, rng) if SHIFT2 else test_shift(xyz, m, rng)
+
+
+def query_variant(xyz, m, var):
+    """raw | P1 (fix wrists+nose) | P2 (P1 + elbows masked)"""
+    global FIX_ELBOW
+    if var == "raw":
+        return xyz, m
+    keep, FIX_ELBOW = FIX_ELBOW, var == "P2"
+    out = fix_pose(xyz, m)
+    FIX_ELBOW = keep
+    return out
 
 
 def resample(xyz, m, L):
@@ -724,9 +760,74 @@ def trim_idle(xyz, m, pad=2):
     return xyz[a:b], m[a:b]
 
 
+def pose_offset(xyz, m):
+    """17 Dec: median (hand wrist - pose wrist) over frames where both are detected, both hands; None if too few."""
+    d = []
+    for pj, hj in ((6, 28), (5, 7)):
+        ok = m[:, pj] & m[:, hj]
+        if ok.any():
+            d.append(xyz[ok, hj, :2].astype(np.float32) - xyz[ok, pj, :2].astype(np.float32))
+    d = np.concatenate(d) if d else np.zeros((0, 2), np.float32)
+    return np.median(d, 0) if len(d) >= 3 else None
+
+
+FIX_ELBOW = os.environ.get("NSL_POSEFIX_ELBOW") == "1"
+NOSE_FROM_LIPS = np.array([0.011, -0.107], np.float32)  # training median of pose nose - lip-ring centre (shoulder units), set in setup()
+
+
+def fix_pose(xyz, m, thr=0.25):
+    """17 Dec: in the Final TEST clips the pose WRISTS and NOSE sit ~1.5-2 shoulder widths away from the hand-model
+    wrists and the face (training: pose wrist = hand wrist within ~0.03), while shoulders, elbows, hands and face are
+    plausible. Replace the pose wrists with the hand wrists (missing where the hand is missing) and the pose nose with
+    lip-ring centre + training offset. Label-free, per clip; clips with offset below thr are untouched."""
+    t = pose_offset(xyz, m)
+    if t is None or np.linalg.norm(t) < thr:
+        return xyz, m
+    x = xyz.astype(np.float32).copy()
+    m = m.copy()
+    for pj, hj in ((6, 28), (5, 7)):
+        x[:, pj] = x[:, hj]
+        m[:, pj] = m[:, hj]
+    lips = list(range(49, 69))
+    okf = m[:, 49]
+    x[:, 0] = 0
+    x[okf, 0, :2] = x[okf][:, lips, :2].mean(1) + NOSE_FROM_LIPS
+    x[okf, 0, 2] = x[okf][:, lips, 2].mean(1)
+    m[:, 0] = okf
+    if FIX_ELBOW:
+        m[:, [3, 4]] = False  # elbows are also displaced in many test clips (forearm 1.4-2x training length)
+    x[~m] = 0
+    return x.astype(xyz.dtype), m
+
+
+def mask_pose(cache):
+    """18 Dec: copy of a cache with pose nose, elbows and wrists marked missing (NSL_NOPOSE models)."""
+    out = {}
+    for k, (x, mm) in cache.items():
+        x, mm = x.copy(), mm.copy()
+        mm[:, [0, 3, 4, 5, 6]] = False
+        x[~mm] = 0
+        out[k] = (x, mm)
+    return out
+
+
 def setup():
     t1, t2, test, labels = load_tables()
     cache = torch.load(WORK / "cache.pt", weights_only=False)
+    if os.environ.get("NSL_NOPOSE") == "1":  # 17 Dec: never use the unreliable pose points (nose, elbows, wrists)
+        cache = mask_pose(cache)
+    if os.environ.get("NSL_POSEFIX") == "1":
+        tr_ids = [int(v) for v in t2.sequence_id[:400]]
+        NOSE_FROM_LIPS[:] = np.median(np.concatenate([(cache[i][0][cache[i][1][:, 0] & cache[i][1][:, 49], 0, :2].astype(np.float32)
+                                                       - cache[i][0][cache[i][1][:, 0] & cache[i][1][:, 49]][:, 49:69, :2].astype(np.float32).mean(1)) for i in tr_ids]), 0)
+        n = 0
+        task = os.environ.get("NSL_POSEFIX_TASK", "both")  # 17 Dec: t2 / t1 / both (test clips of that task only)
+        keys = list(cache) if task == "both" else [int(v) for v in test.sequence_id[test.task_type == ("recognition" if task == "t2" else "translation")]]
+        for k in keys:
+            new = fix_pose(*cache[k])
+            n += new[0] is not cache[k][0]
+            cache[k] = new
+        print(f"pose-fix: shifted pose points in {n} of {len(cache)} clips", flush=True)
     if ABL["trim"]:  # recognition clips only
         for s in [*t2.sequence_id, *test.sequence_id[test.task_type == "recognition"]]:
             cache[int(s)] = trim_idle(*cache[int(s)])
@@ -780,6 +881,15 @@ def cmd_cv(args):
         _, _, em_tr = predict(model, cache, [s for s, _, _ in t2_tr], L_T2)
         tr_lab = np.array([i for _, i, _ in t2_tr])
         dump |= {f"va_em{f}": em_va, f"tr_em{f}": em_tr}
+        if SHIFT3:  # 17 Dec: also the label-free fixes applied to the corrupted hold-outs, and T1 under corruption
+            for var in ("P1", "P2"):
+                vq = {int(x): query_variant(*qcache[int(x)], var) for x in t2_va.sequence_id}
+                dump[f"va_em{f}_{var}"] = predict(model, vq, [int(x) for x in t2_va.sequence_id], L_T2)[2]
+            crng = np.random.default_rng(777 + f)
+            c1 = {int(x): pose_corrupt(*cache[int(x)], crng, lh_drop=0.0) for x in va.sequence_id}
+            for var in ("raw", "P1", "P2"):
+                vq = {k: query_variant(*v, var) for k, v in c1.items()}
+                dump.setdefault(f"t1_wl_{var}", np.zeros((len(t1), len(vocab_index)), np.float32))[folds == f] = predict(model, vq, [int(x) for x in va.sequence_id], L_T1)[1]
         sc = class_scores(sl, em_va, em_tr, tr_lab, len(sign_list))
         t2_scores.append({mode_name(m, a): score_t2([sign_list[i] for i in decide(sc[m], a)], list(t2_va.sign))
                           for m, a in T2_MODES})

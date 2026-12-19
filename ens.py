@@ -27,6 +27,8 @@ ap.add_argument("--dtw-spread", action="store_true", help="D36b: add finger-spre
 ap.add_argument("--same-pen", type=float, default=0.0, help="D38: penalty on gallery clips by the query's own signer (participant_id; OOF best 1.0 with palm DTW; 0 = off)")
 ap.add_argument("--t2-only-models", nargs="*", default=[], help="D32: models used for T2 only (e.g. ASL-pretrained; user rule: ASL weights for recognition only); never enter T1")
 ap.add_argument("--t1-only-models", nargs="*", default=[], help="models used for T1 only (never T2), e.g. to keep T1 = A+B+D while T2 = D+C")
+ap.add_argument("--t1-dtw-kind", default="base", choices=["base", "palm", "spread"], help="17 Dec: T1 DTW angle features (t1_cv.py: spread+trim best, 0.1333 vs base 0.1314)")
+ap.add_argument("--t1-dtw-trim", action="store_true", help="17 Dec: cut idle frames before T1 DTW")
 ap.add_argument("--dtw-trim", action="store_true", help="Final: cut idle frames before T2 DTW matching")
 ap.add_argument("--out", required=True)
 a = ap.parse_args()
@@ -53,19 +55,22 @@ for spec in a.models + a.t2_only_models + a.t1_only_models:  # D40: "model.pt@an
     t2_ok = spec not in a.t1_only_models
     f, _, opts = spec.partition("@")
     opts = set(opts.split(",")) - {""}
-    assert opts <= {"angles", "noface", "trim", "d384", *nsl.BACKBONES}, f"unknown model option {opts}"
+    assert opts <= {"angles", "noface", "trim", "d384", "nopose", *nsl.BACKBONES}, f"unknown model option {opts}"
     nsl.CFG["arch"] = next(iter(opts & set(nsl.BACKBONES)), "convtf")
     nsl.ABL["angles"], nsl.ABL["no_face"] = "angles" in opts, "noface" in opts
     nsl.DIN = nsl.NJ * 3 * 2 + 42 * 3 + 4 + (30 if "angles" in opts else 0)
     model = nsl.Net(len(sign_list), len(vocab_index), **({"d": 384} if "d384" in opts else {})).to(nsl.DEV)
     t2c = trimmed if "trim" in opts else cache
+    c1 = cache
+    if "nopose" in opts:  # 18 Dec: model trained with NSL_NOPOSE=1 (pose nose/elbows/wrists masked); DTW/trim keep full landmarks
+        t2c, c1 = nsl.mask_pose(t2c), nsl.mask_pose(cache)
     model.load_state_dict(torch.load(f, map_location="cpu"))
     model.eval()
     if t2_ok:
         sl, _, em = nsl.predict(model, t2c, [int(x) for x in te2.sequence_id], nsl.L_T2)
         _, _, em_tr = nsl.predict(model, t2c, [x for x, _ in t2_all], nsl.L_T2)
     if t1_ok:
-        _, wl, _ = nsl.predict(model, cache, [int(x) for x in te1.sequence_id], nsl.L_T1)
+        _, wl, _ = nsl.predict(model, c1, [int(x) for x in te1.sequence_id], nsl.L_T1)
     if t2_ok and a.dtw:
         same = (np.asarray(te2.participant_id.values, dtype=object)[:, None]
                 == np.asarray(t2.participant_id.values, dtype=object)[None, :]).astype(np.float32)
@@ -82,8 +87,10 @@ B = B / np.maximum(B.sum(1, keepdims=True), 1) ** a.gamma
 if a.t1_dtw:  # D37: s_c + lam * std_row(s) * zrow(-min DTW to the training clips of phrase c)
     import dtw_t2
     tr1 = [(int(r.sequence_id), r.phrase) for r in t1.itertuples()]
-    G = np.stack([dtw_t2.angle_feats(*cache[x], L=64) for x, _ in tr1])
-    Q = np.stack([dtw_t2.angle_feats(*cache[int(x)], L=64) for x in te1.sequence_id])
+    kw = {"base": dict(), "palm": dict(palm=True), "spread": dict(palm=True, elbow=False, spread=True)}[a.t1_dtw_kind]
+    get = (lambda x: nsl.trim_idle(*cache[x])) if a.t1_dtw_trim else (lambda x: cache[x])
+    G = np.stack([dtw_t2.angle_feats(*get(x), L=64, **kw) for x, _ in tr1])
+    Q = np.stack([dtw_t2.angle_feats(*get(int(x)), L=64, **kw) for x in te1.sequence_id])
     sd = G.std((0, 1), keepdims=True) + 1e-6
     Dq = np.stack([dtw_t2.dtw_many(q, G / sd) for q in Q / sd])
     col = {p: k for k, p in enumerate(bank)}
@@ -103,5 +110,5 @@ sub = pd.DataFrame({"sequence_id": test.sequence_id, "task_type": test.task_type
 assert len(sub) == len(test) and sub.prediction.notna().all() and (sub.prediction.str.len() > 0).all()
 assert sub[sub.task_type == "recognition"].prediction.isin(sign_index).all()
 sub.to_csv(a.out, index=False, encoding="utf-8")
-print(f"wrote {a.out}: {len(sub)} rows from {len(a.models)} models (+{len(a.t2_only_models)} T2-only, +{len(a.t1_only_models)} T1-only); T2 {a.t2_mode}, tau {a.tau}, gamma {a.gamma}, tta {a.tta}, dtw {a.dtw} (palm {a.dtw_palm}, noelbow {a.dtw_noelbow}, spread {a.dtw_spread}, same-pen {a.same_pen}), t1-dtw {a.t1_dtw}; "
+print(f"wrote {a.out}: {len(sub)} rows from {len(a.models)} models (+{len(a.t2_only_models)} T2-only, +{len(a.t1_only_models)} T1-only); T2 {a.t2_mode}, tau {a.tau}, gamma {a.gamma}, tta {a.tta}, dtw {a.dtw} (palm {a.dtw_palm}, noelbow {a.dtw_noelbow}, spread {a.dtw_spread}, same-pen {a.same_pen}), t1-dtw {a.t1_dtw} ({a.t1_dtw_kind}{', trim' if a.t1_dtw_trim else ''}); "
       f"distinct T2 {sub[sub.task_type == 'recognition'].prediction.nunique()}, distinct T1 {sub[sub.task_type == 'translation'].prediction.nunique()}")
