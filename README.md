@@ -1,133 +1,138 @@
-# Landmark-Only Nepali Sign Language Translation and Recognition
+# aida2-nsl-bosc: Team BOSC, AiDA 2.0 Nepali Sign Language Research Final
 
-**Team BOSC · AiDA Impact Challenge 2026 (AiDA 2.0) · NSL Research Track, finalist**
+This repository holds Team BOSC's code for the AiDA Impact Challenge 2026 (AiDA 2.0), NSL Research Track, Final round (Kaggle `aida-2026-nsl-final`). The system works from MediaPipe 3D landmarks only:
 
-This repository has the code for our system. It translates Nepali Sign Language (NSL) into text and recognises isolated signs, using **only MediaPipe 3D landmarks**: no RGB video, no audio.
+- **Task 1 (translation):** a signed phrase in, Devanagari text out.
+- **Task 2 (recognition):** an isolated sign in, one of 1,498 labels out.
 
-| Task | Input | Output | Metric |
+**Team:**
+- Siddanta Sodari (team leader, AIDA-2026-0029)
+- Rajib Sedai (AIDA-2026-0030)
+- Birendra Multiple Campus
+
+> **NDA.** This repository contains no competition data: no `.npz` files, no `train_*.csv` or `test.csv`, and not the official `metric.py`. It contains no notebook outputs and no credentials. Every script prints aggregate numbers only.
+
+## Selected submissions (final picks)
+
+| Pick | Kaggle ref | Public LB | Files |
 |---|---|---|---|
-| **T1: Translation** | Signed phrase (landmarks) | Devanagari Nepali text | 0.4 BLEU-4 + 0.3 ROUGE-L + 0.3 chrF++ |
-| **T2: Recognition** | Isolated sign (landmarks) | One of 1,498 labels | 0.4 Accuracy + 0.6 Macro F1 |
+| **1. X35b** | 60121542 | **0.18338** | `submission/X35b/` (also `submission/submission_task1.csv`, `submission/submission_task2.csv`) |
+| **2. X28** | 60117566 | 0.18254 | `submission/X28/` |
 
-The final score is the mean of the T1 and T2 scores.
+X35b uses the X28 recipe with more model seeds. The gap between them (0.0008) is our measured leaderboard noise floor.
 
-> [!IMPORTANT]
-> **No competition data is included.** The dataset, its labels and phrases, and the official `metric.py` are covered by the AiDA 2026 Research Track NDA. Every script prints aggregate numbers only.
-
----
-
-## Highlights
-
-- **1st place in the semifinal** (private leaderboard 0.12556).
-- **Final round: 0.0462 → 0.1834 public.** The gain came from finding faults in the test recordings and repairing them without labels, not from larger models.
-- **Five encoders compared under controlled conditions.** Features, heads, training and decoding are identical across variants; only the temporal encoder changes.
-- **Small models (0.7–3.8M parameters).** They run on landmarks alone, so they suit on-device use and keep video private.
-
-## Results (Kaggle `aida-2026-nsl-final`, public leaderboard)
-
-| Submission | Description | Public LB |
-|---|---|:-:|
-| Variant A | Conv1D + Transformer | 0.0462 |
-| Variant B | ST-GCN | 0.0238 |
-| Variant C | BiGRU | 0.0316 |
-| Variant D | Dilated TCN | 0.0203 |
-| Variant E | Conformer | 0.0212 |
-| X15 | Pose-free encoders + angle-DTW re-ranking | 0.1509 |
-| X28 ★ | X15 + label-free repairs of the test recordings | 0.1825 |
-| **X35b ★** | X28 recipe with more model seeds | **0.1834** |
-
-★ = our two selected final submissions. X35b and X28 differ only in seeds, so the gap between them (0.0008) is our measured leaderboard noise floor.
-
-**Pitch deck:** [`docs/TeamBOSC_AiDA2026_NSL_Pitch.pdf`](docs/TeamBOSC_AiDA2026_NSL_Pitch.pdf) (13 slides, 5-minute final presentation).
-
-## Method
-
-**1. Features.**
-- 77 joints per frame: 7 upper-body, 2×21 hand, 28 face.
-- Normalised to the shoulders.
-- Resampled using detected frames only.
-- 622 features per frame: positions, masked velocities, wrist-relative hand shape, finger-bend angles.
-
-**2. One shared encoder for both tasks.** Five interchangeable backbones are selected with `--arch convtf | stgcn | gru | tcn | conformer`.
-
-**3. Recognition as one-shot retrieval.** Centred cosine k-NN over the training gallery, re-ranked by training-free joint-angle DTW. This suits the data: 88.7% of classes have a single example.
-
-**4. Translation as phrase retrieval.** A bag-of-words head scores every training phrase. Minimum-Bayes-risk selection then picks the phrase, with the competition metric as its utility.
-
-**5. Label-free test-condition repairs.**
-- Drop the misregistered pose points.
-- Re-anchor the shoulders on the face.
-- Convert depth to the training convention.
-- Smooth the frame-to-frame jitter.
-- Train with camera-turn augmentation and de-yaw the test clips.
-
-We reproduced each repair's fault on held-out training clips and kept the repair only when it recovered the measured loss.
-
-## Repository Structure
+## Repository layout
 
 ```
-.
-├── nsl.py                    # Core pipeline: preprocessing, 5 encoders, training, CV, submission
-├── ens.py                    # Model ensembling: T2 kNN + DTW, T1 MBR retrieval
-├── dtw_t2.py, hand_sig.py    # Angle-DTW re-ranking, handshape-codebook signals
-├── pretrain_multi.py         # Encoder pretraining for T2 (public ASL data)
-├── pretrain/                 # ASL ISLR pretraining script
-├── make_kernel.py            # Packages runs as private Kaggle notebooks
-├── autopilot.py              # Run automation
-├── validate_sub.py           # Pre-upload submission checks
-├── *_cv.py                   # Validation experiments, one per idea
-├── proxy_*.py, audit_*.py    # Label-free test-shift audits
-├── runs/*.sh                 # Training and build scripts for each submission
-└── docs/                     # Final pitch deck (PDF)
+src/
+  nsl.py                 core pipeline: features, the 5 encoders, training, CV, submission
+  ens.py                 ensembling: T2 kNN + angle-DTW re-rank, T1 MBR phrase retrieval
+  dtw_t2.py, hand_sig.py DTW and handshape-codebook signals
+  validate_sub.py        submission format checks
+  preprocessing/         preprocess.py        (entry point -> nsl.py prep)
+  models/                architectures.py     (the 5 variants: convtf, stgcn, gru, tcn, conformer)
+  training/              train.py (-> nsl.py full|cv), islr_pretrain_xs.py, pretrain_multi.py (ASL pretraining, T2 only)
+  inference/             predict.py           (-> ens.py)
+configs/                 variant_A..E_*.yaml  (one config per architecture submission)
+scripts/runs/            exact build and training scripts for every submission (build_X27.sh, build_x36.sh, build_rounds.sh, ...)
+scripts/                 make_kernel.py (Kaggle notebook packaging), autopilot.py
+experiments/             validation and ablation scripts behind the report (CV, label-free test audits)
+submission/              the selected Kaggle CSVs, full and split by task
+docs/                    final report and presentation
+requirements.txt         pinned dependencies
 ```
 
-## Getting Started
+## The five architecture variants
 
-**Requirements:**
-- Python 3.12
-- PyTorch, NumPy, pandas, SciPy
-- Runs on CUDA, Apple MPS or CPU
+| Variant | `--arch` | Encoder | Config | Public LB |
+|---|---|---|---|---|
+| A | `convtf` | Conv1D + Transformer | `configs/variant_A_convtf.yaml` | 0.0462 |
+| B | `stgcn` | ST-GCN | `configs/variant_B_stgcn.yaml` | 0.0238 |
+| C | `gru` | BiGRU | `configs/variant_C_gru.yaml` | 0.0316 |
+| D | `tcn` | Dilated TCN | `configs/variant_D_tcn.yaml` | 0.0203 |
+| E | `conformer` | Conformer | `configs/variant_E_conformer.yaml` | 0.0212 |
+
+The encoder classes are `Net`/`ConvBlock`, `STGCN`, `BiGRU`, `TCN` and `Conformer` in `src/nsl.py`. They are re-exported in `src/models/architectures.py`.
+
+## Setup
+
+1. Install Python 3.12 and the pinned dependencies:
+
+   ```bash
+   python3.12 -m venv .venv && . .venv/bin/activate
+   pip install -r requirements.txt
+   ```
+
+2. Point the code at the competition data and work folder. The data is not included; the official `metric.py` must sit in the data folder.
+
+   ```bash
+   export NSL_DATA=/path/to/final-public NSL_WORK=$PWD/work OMP_NUM_THREADS=4
+   ```
+
+Training runs on CUDA (Kaggle T4), Apple MPS or CPU.
+
+**Seeds.** They are fixed in code: `nsl.train_model` calls `torch.manual_seed(seed)` and uses `np.random.default_rng(seed)`. `--seeds N` trains seeds 0 to N-1, and `NSL_SEED_OFF` offsets them. Every ensemble member's seed is fixed in its script under `scripts/runs/`.
+
+## Reproducing the architecture submissions (A–E)
 
 ```bash
-# Point to the competition data (not included); metric.py must be in that folder
-export NSL_DATA=/path/to/final-public
-export NSL_WORK=$PWD/work
-
-# Cross-validate one variant
-python nsl.py cv --epochs 200 --seed 0 --arch convtf --strong-aug --angles --shift-aug
-
-# Train on all data and write a submission
-python nsl.py full --epochs 200 --seeds 3 --arch convtf --strong-aug --angles --shift-aug \
-                   --tau 1 --gamma 1 --t2-mode knn
-
-# Ensemble saved models with DTW re-ranking
-python ens.py --models runs/*/model_seed0.pt --t2-mode knn --dtw 1 --out work/submission.csv
+python src/nsl.py full --epochs 200 --seeds 3 --arch convtf    --strong-aug --angles --shift-aug --tau 1 --gamma 1 --t2-mode knn   # A
+python src/nsl.py full --epochs 200 --seeds 3 --arch stgcn     --strong-aug --angles --shift-aug --tau 1 --gamma 1 --t2-mode knn   # B
+python src/nsl.py full --epochs 200 --seeds 3 --arch gru       --strong-aug --angles --shift-aug --tau 1 --gamma 1 --t2-mode knn   # C
+python src/nsl.py full --epochs 200 --seeds 3 --arch tcn       --strong-aug --angles --shift-aug --tau 1 --gamma 1 --t2-mode knn   # D
+python src/nsl.py full --epochs 200 --seeds 3 --arch conformer --strong-aug --angles --shift-aug --tau 1 --gamma 1 --t2-mode knn   # E
 ```
 
-The exact model lists and environment flags for each submission are in `runs/`. The scripts contain absolute paths from our own machines; adjust them to yours.
+Validation (5-fold CV scored with `metric.py`) uses the same flags with `python src/nsl.py cv --epochs 200 --seed 0 ...`.
 
-## External Data
+## Reproducing the two selected submissions
 
-The only external resource is the public **Google Isolated Sign Language Recognition** dataset (Kaggle `asl-signs`). We used it only to pretrain the recognition (T2) encoder. Translation (T1) models are trained from scratch on NSL data.
+Both selected submissions ensemble saved models (no-pose, CosFace and camera-turn models for T2; mixed-encoder T1 models). The scripts in `scripts/runs/` expect the trained weights under `runs/` (see Trained weights below) and are run from the repository root with `src/` on the path. The original runs used absolute paths and `../.venv/bin/python`; set the `cd` line and `P=` in the scripts to your checkout and interpreter.
 
-## Team
+```bash
+export PYTHONPATH=$PWD/src
 
-| Member | Role | Finalist ID |
-|---|---|---|
-| **Siddanta Sodari** | Team leader: training, research, approach selection | AIDA-2026-0029 |
-| **Rajib Sedai** | Training runs, shift experiments, evaluation review | AIDA-2026-0030 |
+# Pick 1: X35b (public 0.18338)
+OUT=X35b.csv EXTRA_T1="" zsh scripts/runs/build_x36.sh
 
-Birendra Multiple Campus
+# Pick 2: X28 (public 0.18254)
+OUT=X28_X27_a2a3.csv YW=9 NSL_HANDSIG=pcajac:1 NSL_DROPSIG=1 NSL_DROPSIG_MIN1=0 \
+  EXTRA_MODELS="runs/DROPSIG_s20/model_seed0.pt@nopose,cos,yaw runs/DROPSIG_s21/model_seed0.pt@nopose,cos,yaw" \
+  zsh scripts/runs/build_X27.sh
+```
 
-## Development History
+Each build writes the submission to `runs/cands/$OUT` and then runs `src/validate_sub.py` on it.
 
-The commit history follows the competition timeline:
-- **Semifinal:** pipeline and ASL pretraining.
-- **Final round:** five encoder variants, then the test-shift analysis.
-- **The repairs:** pose-free models, the shoulder, depth, turn and jitter fixes, and the final ensemble.
+**Reproducibility check.** Rebuilding X35b with the command above produced a file byte-identical to the submitted one.
 
-We assembled the history on 19 December 2026 from our timestamped working files and versioned backups of `nsl.py` and `ens.py`. Each commit contains the code as it stood at its date.
+### How the weights were trained
 
-## Status
+Each ensemble member was trained with `src/nsl.py full` plus environment flags:
+- `NSL_NOPOSE=1`: drop the pose points
+- `--cos`: CosFace head
+- `NSL_YAWAUG=25|40`: camera-turn augmentation
+- `--init islr_xs.pt`: ASL-pretrained initialisation, T2 only
 
-This is the code as submitted for the AiDA 2.0 Final on 19 December 2026. We plan to clean it up and document it further.
+The exact command for each member is in the training scripts:
+- `scripts/runs/mac_*.sh`
+- the Kaggle notebook builders (`scripts/make_kernel.py`, `scripts/runs/kr_*` recipes)
+
+## Trained weights
+
+The weights for the two selected submissions (about 800 MB, `runs/**/model_seed0.pt`) are attached to this repository's GitHub release **`weights-final`**:
+https://github.com/siddanta-ar1/aida2-nsl-bosc/releases/tag/weights-final
+
+Unpack them at the repository root so that the `runs/...` paths in the build scripts resolve.
+
+## External data
+
+The only external data is the public Google Isolated Sign Language Recognition dataset (Kaggle `asl-signs`). We used it only to pretrain the T2 encoder (`src/training/islr_pretrain_xs.py`). The ASL data stayed on Kaggle. T1 models are trained from scratch on NSL data.
+
+## Documents
+
+- `docs/BOSC_AiDA2026_Final_Report.pdf`: technical report (official template)
+- `docs/BOSC_AiDA2026_Final_Presentation.pptx` / `.pdf`: final presentation (official template)
+
+## Development history
+
+The commit history follows the competition timeline, from semifinal to Final. We assembled it on 19 December 2026 from our timestamped working files and versioned backups of `nsl.py` and `ens.py`. Each commit contains the code as it stood at its date.

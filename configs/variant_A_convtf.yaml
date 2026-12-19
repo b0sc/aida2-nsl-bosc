@@ -1,0 +1,7 @@
+# Variant A (Conv1D+Transformer): Kaggle architecture submission, Final round (report Table 1)
+arch: convtf
+command: python src/nsl.py full --epochs 200 --seeds 3 --arch convtf --strong-aug --angles --shift-aug --tau 1 --gamma 1 --t2-mode knn
+epochs: 200
+seeds: [0, 1, 2]
+optimizer: AdamW (lr 1e-3, weight decay 0.05), OneCycle, grad clip 1.0
+batch: 64 T2 clips + 32 T1 clips
