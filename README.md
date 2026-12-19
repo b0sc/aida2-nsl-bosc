@@ -16,10 +16,10 @@ This repository holds Team BOSC's code for the AiDA Impact Challenge 2026 (AiDA 
 
 | Pick | Kaggle ref | Public LB | Files |
 |---|---|---|---|
-| **1. X35b** | 60121542 | **0.18338** | `submission/X35b/` (also `submission/submission_task1.csv`, `submission/submission_task2.csv`) |
+| **1. X36c** | 60126371 | **0.18338** | built with `scripts/runs/build_x36.sh` (command below) |
 | **2. X28** | 60117566 | 0.18254 | `submission/X28/` |
 
-X35b uses the X28 recipe with more model seeds. The gap between them (0.0008) is our measured leaderboard noise floor.
+X36c = X35b (ref 60121542, public 0.18338) plus 14 more translation (T1) seeds: 33 T1 models (Conformer, TCN, GRU), Task 2 identical. It changed 4 of 50 Task 1 answers and scored exactly the same as X35b. X35b itself is the X28 recipe with 14 more Task 2 seeds; the gap X28 → X35b (0.0008) is our measured leaderboard noise floor.
 
 ## Repository layout
 
@@ -92,8 +92,12 @@ Both selected submissions ensemble saved models (no-pose, CosFace and camera-tur
 ```bash
 export PYTHONPATH=$PWD/src
 
-# Pick 1: X35b (public 0.18338)
-OUT=X35b.csv EXTRA_T1="" zsh scripts/runs/build_x36.sh
+# Pick 1: X36c (public 0.18338) = X35b + 14 extra no-pose T1 models
+X="$(for a in CONFORMER TCN; do for s in 4 5; do printf "runs/${a}T1_s$s/model_seed0.pt@angles,nopose,${(L)a} "; done; done)runs/GRUT1_s5/model_seed0.pt@angles,nopose,gru runs/GRUT1_s6/model_seed0.pt@angles,nopose,gru"
+for k in sid raj; do for i in 0 1 2 3; do a=conformer; [ $i -ge 2 ] && a=tcn; X+=" runs/kout/x36$k/work$i/model_seed0.pt@angles,nopose,$a"; done; done
+OUT=X36c.csv EXTRA_T1="$X" zsh scripts/runs/build_x36.sh
+
+# X35b (public 0.18338, the earlier pick): same command with EXTRA_T1=""
 
 # Pick 2: X28 (public 0.18254)
 OUT=X28_X27_a2a3.csv YW=9 NSL_HANDSIG=pcajac:1 NSL_DROPSIG=1 NSL_DROPSIG_MIN1=0 \
@@ -132,6 +136,7 @@ The only external data is the public Google Isolated Sign Language Recognition d
 
 - `docs/BOSC_AiDA2026_Final_Report.pdf`: technical report (official template)
 - `docs/BOSC_AiDA2026_Final_Presentation.pptx` / `.pdf`: final presentation (official template)
+- `docs/TeamBOSC_AiDA2026_NSL_Final.pptx` / `.pdf`: 15-slide findings deck (data faults and repairs, approaches within noise, noise floor, final picks X36c + X28)
 
 ## Development history
 
