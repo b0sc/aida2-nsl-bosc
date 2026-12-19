@@ -16,7 +16,7 @@ This repository holds Team BOSC's code for the AiDA Impact Challenge 2026 (AiDA 
 
 | Pick | Kaggle ref | Public LB | Files |
 |---|---|---|---|
-| **1. X36c** | 60126371 | **0.18338** | built with `scripts/runs/build_x36.sh` (command below) |
+| **1. X36c** | 60126371 | **0.18338** | `submission/X36c/` (also `submission/submission_task1.csv`, `submission/submission_task2.csv`) |
 | **2. X28** | 60117566 | 0.18254 | `submission/X28/` |
 
 X36c = X35b (ref 60121542, public 0.18338) plus 14 more translation (T1) seeds: 33 T1 models (Conformer, TCN, GRU), Task 2 identical. It changed 4 of 50 Task 1 answers and scored exactly the same as X35b. X35b itself is the X28 recipe with 14 more Task 2 seeds; the gap X28 → X35b (0.0008) is our measured leaderboard noise floor.
