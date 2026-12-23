@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use this code, please cite it as below."
+title: "aida2-nsl-bosc: landmark-only Nepali Sign Language translation and one-shot recognition"
+authors:
+  - family-names: Sodari
+    given-names: Siddanta
+    affiliation: "Birendra Open Source Club, Birendra Multiple Campus"
+  - family-names: Sedai
+    given-names: Rajib
+    affiliation: "Birendra Open Source Club, Birendra Multiple Campus"
+date-released: 2026-12-19
+license: MIT
+repository-code: "https://github.com/b0sc/aida2-nsl-bosc"
+keywords:
+  - sign language
+  - Nepali Sign Language
+  - MediaPipe
+  - pose estimation
+  - one-shot recognition
+  - sign language translation

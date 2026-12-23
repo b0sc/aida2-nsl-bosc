@@ -8,3 +8,5 @@ runs/*/
 metric.py
 __pycache__/
 .venv/
+.DS_Store
+._*
